@@ -1,0 +1,19 @@
+[Unit]
+Description=Discord provider for AMuseD
+After=network-online.target amused.service
+Wants=network-online.target
+
+[Service]
+User=amused-operator
+ExecStart=/usr/local/bin/amused-discord
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=64 78
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,541 @@
+use crate::config::{Config, Route, valid_id};
+use crate::message::{ascii_json_len, project};
+use anyhow::anyhow;
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::{Client, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+const API: &str = "https://discord.com/api/v10";
+const PAGE_BYTES: usize = 64 * 1024;
+const REST_BYTES: usize = 16 * 1024 * 1024;
+
+pub struct Discord {
+    client: Client,
+    config: Arc<Config>,
+    base: String,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Invalid,
+    Forbidden,
+    Missing,
+    Filtered,
+    Unavailable,
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+    fn response(&self) -> Value {
+        let reason = match self {
+            Self::Invalid => "invalid",
+            Self::Forbidden => "forbidden",
+            Self::Filtered => "filtered",
+            Self::Missing | Self::Unavailable => "unavailable",
+        };
+        json!({"state":"refused", "reason":reason})
+    }
+
+    fn from_status(status: StatusCode) -> Self {
+        match status {
+            StatusCode::FORBIDDEN => Self::Forbidden,
+            StatusCode::NOT_FOUND => Self::Missing,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs<'a> {
+    cursor: Option<&'a str>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs<'a> {
+    channel_id: &'a str,
+    cursor: Option<&'a str>,
+    limit: Option<usize>,
+    reply_to: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReactArgs<'a> {
+    channel_id: &'a str,
+    message_id: &'a str,
+    emoji: &'a str,
+}
+
+fn page_limit(limit: Option<usize>) -> Result<usize> {
+    let limit = limit.unwrap_or(20);
+    (1..=50)
+        .contains(&limit)
+        .then_some(limit)
+        .ok_or(Failure::Invalid)
+}
+
+fn position<'a>(cursor: Option<&'a str>, prefix: &str) -> Result<Option<&'a str>> {
+    cursor
+        .map(|s| {
+            s.strip_prefix(prefix)
+                .filter(|id| valid_id(id))
+                .ok_or(Failure::Invalid)
+        })
+        .transpose()
+}
+
+fn page(key: &str, rows: Vec<Value>, cursor: Option<String>) -> Value {
+    json!({(key):rows, "next_cursor":cursor})
+}
+
+// Compute the complete page size with its candidate cursor before consuming a row.
+fn fits(key: &str, row_bytes: usize, cursor: &Option<String>) -> bool {
+    ascii_json_len(&json!({(key):[], "next_cursor":cursor})) + row_bytes <= PAGE_BYTES
+}
+
+impl Discord {
+    pub fn new(config: Arc<Config>) -> anyhow::Result<Self> {
+        let mut auth = HeaderValue::from_str(&format!("Bot {}", config.token()))
+            .map_err(|_| anyhow!("invalid Discord credential"))?;
+        auth.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, auth);
+        let client = Client::builder()
+            .user_agent(concat!(
+                "DiscordBot (https://github.com/olafgrette/amused-discord, ",
+                env!("CARGO_PKG_VERSION"),
+                ")"
+            ))
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .map_err(|_| anyhow!("could not initialize Discord HTTP client"))?;
+        Ok(Self {
+            client,
+            config,
+            base: API.into(),
+        })
+    }
+
+    pub async fn invoke(&self, command: &str, args: &Value, budget: Duration) -> Value {
+        let Some(deadline) = Instant::now().checked_add(budget) else {
+            return Failure::Invalid.response();
+        };
+        let mut possible_write = false;
+        let run = async {
+            if Instant::now() >= deadline {
+                return Err(Failure::Unavailable);
+            }
+            if !args.is_object() {
+                return Err(Failure::Invalid);
+            }
+            match command {
+                "discord.list_channels" => {
+                    self.list(
+                        ListArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
+                        deadline,
+                    )
+                    .await
+                }
+                "discord.read" => {
+                    self.read(
+                        ReadArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
+                        deadline,
+                    )
+                    .await
+                }
+                "discord.react" => {
+                    self.react(
+                        ReactArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
+                        deadline,
+                        &mut possible_write,
+                    )
+                    .await
+                }
+                _ => Err(Failure::Invalid),
+            }
+        };
+        match timeout_at(deadline, run)
+            .await
+            .unwrap_or(Err(Failure::Unavailable))
+        {
+            Ok(result) => result,
+            Err(_) if possible_write => json!({"state":"unknown"}),
+            Err(err) => err.response(),
+        }
+    }
+
+    fn route(&self, id: &str) -> Result<&Route> {
+        if !valid_id(id) {
+            return Err(Failure::Invalid);
+        }
+        self.config.routes.get(id).ok_or(Failure::Forbidden)
+    }
+
+    async fn get(&self, path: &str, deadline: Instant) -> Result<Value> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Failure::Unavailable);
+            }
+            let response = self
+                .client
+                .get(format!("{}{path}", self.base))
+                .send()
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            match response.status() {
+                StatusCode::OK => return read_json(response, REST_BYTES).await,
+                StatusCode::TOO_MANY_REQUESTS => rate_limit_wait(response, deadline).await?,
+                status => return Err(Failure::from_status(status)),
+            }
+        }
+    }
+
+    async fn bot_with_content_access(&self, deadline: Instant) -> Result<String> {
+        let app = self.get("/applications/@me", deadline).await?;
+        const MESSAGE_CONTENT: u128 = (1 << 18) | (1 << 19);
+        let flags = match app.get("flags_new") {
+            Some(bits) => bits.as_str().and_then(|s| s.parse::<u128>().ok()),
+            None => app["flags"].as_u64().map(u128::from),
+        };
+        if flags.ok_or(Failure::Unavailable)? & MESSAGE_CONTENT == 0 {
+            return Err(Failure::Unavailable);
+        }
+        let current_user;
+        let bot = match app.get("bot") {
+            Some(user) => user,
+            None => {
+                current_user = self.get("/users/@me", deadline).await?;
+                &current_user
+            }
+        };
+        bot["id"]
+            .as_str()
+            .filter(|id| valid_id(id))
+            .map(str::to_owned)
+            .ok_or(Failure::Unavailable)
+    }
+
+    async fn channel(&self, route: &Route, deadline: Instant) -> Result<Value> {
+        let channel = self
+            .get(&format!("/channels/{}", route.channel_id), deadline)
+            .await?;
+        if channel["id"] != route.channel_id || channel["guild_id"] != route.guild_id {
+            return Err(Failure::Forbidden);
+        }
+        // Text, voice, announcement, threads, and stage voice carry message history.
+        match channel["type"].as_u64() {
+            Some(0 | 2 | 5 | 10..=13) => Ok(channel),
+            Some(_) => Err(Failure::Forbidden),
+            None => Err(Failure::Unavailable),
+        }
+    }
+
+    async fn history_permission(
+        &self,
+        channel: &Value,
+        bot: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let id = channel["id"].as_str().ok_or(Failure::Unavailable)?;
+        let perms = self
+            .get(
+                &format!("/channels/{id}/permissions/member/{bot}"),
+                deadline,
+            )
+            .await?;
+        let bits: u128 = perms["permissions"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or(Failure::Unavailable)?;
+        const VIEW_CHANNEL: u128 = 1 << 10;
+        const READ_MESSAGE_HISTORY: u128 = 1 << 16;
+        const CONNECT: u128 = 1 << 20;
+        let mut needed = VIEW_CHANNEL | READ_MESSAGE_HISTORY;
+        if matches!(channel["type"].as_u64(), Some(2 | 13)) {
+            needed |= CONNECT;
+        }
+        (bits & needed == needed)
+            .then_some(())
+            .ok_or(Failure::Forbidden)
+    }
+
+    async fn channel_row(&self, route: &Route, bot: &str, deadline: Instant) -> Result<Value> {
+        let channel = self.channel(route, deadline).await?;
+        self.history_permission(&channel, bot, deadline).await?;
+        let mut row = json!({"channel_id":route.channel_id});
+        if let Some(name) = channel["name"]
+            .as_str()
+            .and_then(|s| self.config.inbound_text(s))
+        {
+            row["name"] = Value::String(name);
+        }
+        Ok(row)
+    }
+
+    async fn list(&self, args: ListArgs<'_>, deadline: Instant) -> Result<Value> {
+        let limit = page_limit(args.limit)?;
+        let routes = &self.config.routes;
+        let start = match position(args.cursor, "channels:offset:")? {
+            Some(offset) => offset
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n < routes.len())
+                .ok_or(Failure::Invalid)?,
+            None => 0,
+        };
+        let bot = self.bot_with_content_access(deadline).await?;
+        let mut rows = vec![];
+        let mut bytes = 0;
+        let mut consumed = start;
+        let cursor = |index| (index < routes.len()).then(|| format!("channels:offset:{index}"));
+        // Finish the page with the last completed position if a later request stalls.
+        let scan_deadline = deadline
+            - (deadline.saturating_duration_since(Instant::now()) / 10)
+                .min(Duration::from_millis(50));
+        for route in routes.values().skip(start).take(limit) {
+            let result =
+                timeout_at(scan_deadline, self.channel_row(route, &bot, scan_deadline)).await;
+            let row = match result.unwrap_or(Err(Failure::Unavailable)) {
+                Ok(row) => row,
+                Err(Failure::Forbidden | Failure::Missing) => {
+                    consumed += 1;
+                    continue;
+                }
+                Err(Failure::Unavailable) if consumed > start => break,
+                Err(err) => return Err(err),
+            };
+            let next = cursor(consumed + 1);
+            let size = bytes + usize::from(!rows.is_empty()) + ascii_json_len(&row);
+            if !fits("channels", size, &next) {
+                if consumed == start {
+                    return Err(Failure::Unavailable);
+                }
+                break;
+            }
+            bytes = size;
+            consumed += 1;
+            rows.push(row);
+        }
+        Ok(page("channels", rows, cursor(consumed)))
+    }
+
+    async fn read(&self, args: ReadArgs<'_>, deadline: Instant) -> Result<Value> {
+        let route = self.route(args.channel_id)?;
+        if args.reply_to.is_some() {
+            return Err(Failure::Unavailable);
+        }
+        let limit = page_limit(args.limit)?;
+        let prefix = format!("history:{}:{}:", route.guild_id, route.channel_id);
+        let before = position(args.cursor, &prefix)?;
+        let bot = self.bot_with_content_access(deadline).await?;
+        let channel = self.channel(route, deadline).await?;
+        let name = channel["name"]
+            .as_str()
+            .and_then(|s| self.config.inbound_text(s));
+        let mut path = format!(
+            "/channels/{}/messages?limit={}",
+            route.channel_id,
+            limit + 1
+        );
+        if let Some(id) = before {
+            path.push_str("&before=");
+            path.push_str(id);
+        }
+        let response = self.get(&path, deadline).await?;
+        let raw = response.as_array().ok_or(Failure::Unavailable)?;
+        if raw.is_empty() {
+            // Discord also returns [] when READ_MESSAGE_HISTORY is missing.
+            self.history_permission(&channel, &bot, deadline).await?;
+        }
+        if raw.len() > limit + 1 {
+            return Err(Failure::Unavailable);
+        }
+        let mut previous = before.and_then(|s| s.parse::<u64>().ok());
+        let mut rows = vec![];
+        let mut bytes = 0;
+        let mut cursor = None;
+        for (i, message) in raw.iter().take(limit).enumerate() {
+            if Instant::now() >= deadline {
+                return Err(Failure::Unavailable);
+            }
+            let id = message["id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .ok_or(Failure::Unavailable)?;
+            let numeric_id = id.parse::<u64>().map_err(|_| Failure::Unavailable)?;
+            if previous.is_some_and(|prev| numeric_id >= prev) {
+                return Err(Failure::Unavailable);
+            }
+            previous = Some(numeric_id);
+            let next = (i + 1 < raw.len()).then(|| format!("{prefix}{id}"));
+            if let Some(row) = project(message, route, name.as_deref(), &bot, &self.config) {
+                let size = bytes + usize::from(!rows.is_empty()) + ascii_json_len(&row);
+                if !fits("messages", size, &next) {
+                    if rows.is_empty() {
+                        return Err(Failure::Unavailable);
+                    }
+                    break;
+                }
+                bytes = size;
+                rows.push(row);
+            }
+            // Filtered rows consume a position. A row rejected for size does not.
+            cursor = next;
+        }
+        rows.reverse();
+        Ok(page("messages", rows, cursor))
+    }
+
+    async fn react(
+        &self,
+        args: ReactArgs<'_>,
+        deadline: Instant,
+        possible_write: &mut bool,
+    ) -> Result<Value> {
+        let route = self.route(args.channel_id)?;
+        if !valid_id(args.message_id) || !valid_emoji(args.emoji) {
+            return Err(Failure::Invalid);
+        }
+        if !self.config.outgoing_allowed(args.emoji) {
+            return Err(Failure::Filtered);
+        }
+        let target = format!(
+            "/channels/{}/messages/{}",
+            route.channel_id, args.message_id
+        );
+        let encoded: String = url::form_urlencoded::byte_serialize(args.emoji.as_bytes()).collect();
+        let url = format!("{}{target}/reactions/{encoded}/@me", self.base);
+        let receipt = || json!({"state":"reacted", "channel_id":args.channel_id, "message_id":args.message_id, "emoji":args.emoji});
+        loop {
+            let bot = self.bot_with_content_access(deadline).await?;
+            let channel = self.channel(route, deadline).await?;
+            // GET of a specific message enforces VIEW_CHANNEL and READ_MESSAGE_HISTORY.
+            let raw = self.get(&target, deadline).await?;
+            if raw["id"] != args.message_id || raw["channel_id"] != args.channel_id {
+                return Err(Failure::Forbidden);
+            }
+            let name = channel["name"]
+                .as_str()
+                .and_then(|s| self.config.inbound_text(s));
+            if project(&raw, route, name.as_deref(), &bot, &self.config).is_none() {
+                return Err(Failure::Filtered);
+            }
+            if *possible_write && has_own_reaction(&raw, args.emoji) {
+                return Ok(receipt());
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::Unavailable);
+            }
+            let earlier_ambiguity = *possible_write;
+            *possible_write = true;
+            match self
+                .client
+                .put(&url)
+                .header(CONTENT_LENGTH, "0")
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status() == StatusCode::NO_CONTENT => return Ok(receipt()),
+                Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    *possible_write = earlier_ambiguity;
+                    rate_limit_wait(resp, deadline).await?;
+                    continue;
+                }
+                Ok(resp)
+                    if resp.status().is_client_error()
+                        && resp.status() != StatusCode::REQUEST_TIMEOUT =>
+                {
+                    *possible_write = earlier_ambiguity;
+                    return Err(Failure::from_status(resp.status()));
+                }
+                Err(e) if e.is_connect() => {
+                    *possible_write = earlier_ambiguity;
+                    return Err(Failure::Unavailable);
+                }
+                _ => (),
+            }
+            // Retry this idempotent PUT once, after repeating scope and target checks.
+            if earlier_ambiguity {
+                return Err(Failure::Unavailable);
+            }
+        }
+    }
+}
+
+fn valid_emoji(s: &str) -> bool {
+    emojis::get(s).is_some()
+        || s.split_once(':').is_some_and(|(name, id)| {
+            (2..=32).contains(&name.len())
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && valid_id(id)
+        })
+}
+
+fn has_own_reaction(message: &Value, emoji: &str) -> bool {
+    message["reactions"].as_array().is_some_and(|reactions| {
+        reactions.iter().any(|r| {
+            if r["me"] != true {
+                return false;
+            }
+            match emoji.split_once(':') {
+                Some((_, id)) => r["emoji"]["id"] == id,
+                None => {
+                    r["emoji"]["id"].is_null()
+                        && r["emoji"]["name"]
+                            .as_str()
+                            .and_then(emojis::get)
+                            .map(|e| e.as_str())
+                            == emojis::get(emoji).map(|e| e.as_str())
+                }
+            }
+        })
+    })
+}
+
+async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
+    let mut bytes = vec![];
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unavailable)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(Failure::Unavailable);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Failure::Unavailable)
+}
+
+async fn rate_limit_wait(response: Response, deadline: Instant) -> Result<()> {
+    let header = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
+    let seconds = match header {
+        Some(s) => s,
+        None => read_json(response, 4096).await?["retry_after"]
+            .as_f64()
+            .ok_or(Failure::Unavailable)?,
+    };
+    let delay = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| Failure::Unavailable)?
+        .max(Duration::from_millis(1));
+    let until = Instant::now()
+        .checked_add(delay)
+        .filter(|t| *t < deadline)
+        .ok_or(Failure::Unavailable)?;
+    sleep_until(until).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,9 @@
+# Store real credentials only in the deployed config or systemd credential.
+bot_token = "REPLACE_WITH_DISCORD_BOT_TOKEN"
+owner_user_id = "8300"
+muse_skills_dir = "workspace/custom-skills"
+private_phrases = []
+
+[guilds."8000".channels]
+"8100" = "502975d7-ae79-4320-b154-5af11414b775"
+"8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13" # separately allowed thread

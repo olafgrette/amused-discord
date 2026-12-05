@@ -1,0 +1,507 @@
+use super::*;
+use std::collections::VecDeque;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+enum Reply {
+    Http(u16, Value),
+    Disconnect,
+    Stall,
+}
+
+struct Step(String, Reply);
+
+fn http(line: &str, status: u16, value: Value) -> Step {
+    Step(line.to_string(), Reply::Http(status, value))
+}
+
+fn app() -> Step {
+    http(
+        "GET /applications/@me",
+        200,
+        json!({"id":"470","bot":{"id":"42"},"flags":1<<19}),
+    )
+}
+
+fn channel(id: &str, guild: &str, name: &str) -> Step {
+    http(
+        &format!("GET /channels/{id}"),
+        200,
+        json!({"id":id,"guild_id":guild,"type":0,"name":name}),
+    )
+}
+
+fn scopes() -> [Step; 2] {
+    [app(), channel("81", "80", "builds")]
+}
+
+fn perms(id: &str, bits: u64) -> Step {
+    http(
+        &format!("GET /channels/{id}/permissions/member/42"),
+        200,
+        json!({"permissions":bits.to_string()}),
+    )
+}
+
+const HISTORY: u64 = (1 << 10) | (1 << 16);
+
+fn message(id: &str, text: &str) -> Value {
+    json!({"id":id,"channel_id":"81","author":{"id":"84","username":"human"},"timestamp":"2026-01-01T00:00:00Z","type":0,"content":text})
+}
+
+struct Peer {
+    discord: Discord,
+    stop: oneshot::Sender<()>,
+    server: JoinHandle<()>,
+}
+
+impl Peer {
+    async fn new(steps: Vec<Step>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+            bot_token = "fixture-only-token"
+            owner_user_id = "84"
+            private_phrases = ["private"]
+            muse_skills_dir = "skills"
+            [guilds."80".channels]
+            "81" = "502975d7-ae79-4320-b154-5af11414b781"
+            "82" = "502975d7-ae79-4320-b154-5af11414b782"
+            "83" = "502975d7-ae79-4320-b154-5af11414b783"
+            "84" = "502975d7-ae79-4320-b154-5af11414b784"
+        "#,
+        )
+        .unwrap();
+        let config = Config::load(&path, None).unwrap();
+        let mut discord = Discord::new(Arc::new(config)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        discord.base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, mut stopped) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut steps = VecDeque::from(steps);
+            loop {
+                let mut conn = tokio::select! {
+                    accepted = listener.accept() => BufReader::new(accepted.unwrap().0),
+                    _ = &mut stopped => break,
+                };
+                let mut line = String::new();
+                conn.read_line(&mut line).await.unwrap();
+                let expected = steps.pop_front().expect("unexpected request");
+                assert_eq!(line.trim_end(), format!("{} HTTP/1.1", expected.0));
+                let mut auth = false;
+                let mut length = None;
+                loop {
+                    line.clear();
+                    assert!(conn.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("authorization") {
+                            assert_eq!(value.trim(), "Bot fixture-only-token");
+                            auth = true;
+                        } else if key.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                assert!(auth);
+                if expected.0.starts_with("PUT ") {
+                    assert_eq!(length.as_deref(), Some("0"), "reaction PUT body length");
+                }
+                match expected.1 {
+                    Reply::Http(status, value) => {
+                        let body = if status == 204 {
+                            String::new()
+                        } else {
+                            value.to_string()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        conn.get_mut().write_all(response.as_bytes()).await.unwrap();
+                    }
+                    Reply::Disconnect => (),
+                    Reply::Stall => {
+                        // The client must drop the in-flight request when its budget expires.
+                        line.clear();
+                        assert_eq!(conn.read_line(&mut line).await.unwrap(), 0);
+                    }
+                }
+            }
+            assert!(steps.is_empty(), "{} unused responses", steps.len());
+        });
+        Self {
+            discord,
+            stop,
+            server,
+        }
+    }
+
+    async fn call(&self, command: &str, args: Value) -> Value {
+        self.discord
+            .invoke(command, &args, Duration::from_secs(2))
+            .await
+    }
+
+    async fn finish(self) {
+        let _ = self.stop.send(());
+        tokio::time::timeout(Duration::from_secs(2), self.server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lists_only_accessible_routes_and_filters_names() {
+    let peer = Peer::new(vec![
+        app(),
+        channel("81", "80", "private-room"),
+        perms("81", HISTORY),
+        app(),
+        channel("82", "99", "foreign"),
+        channel("83", "80", "unreadable"),
+        perms("83", 1 << 10),
+        channel("84", "80", "builds"),
+        perms("84", HISTORY),
+    ])
+    .await;
+    let one = peer.call("discord.list_channels", json!({"limit":1})).await;
+    assert_eq!(one["channels"], json!([{"channel_id":"81"}]));
+    let two = peer
+        .call(
+            "discord.list_channels",
+            json!({"cursor":one["next_cursor"]}),
+        )
+        .await;
+    assert_eq!(
+        two,
+        json!({"channels":[{"channel_id":"84","name":"builds"}],"next_cursor":null})
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
+    let peer = Peer::new(vec![
+        http(
+            "GET /applications/@me",
+            200,
+            json!({"id":"470","flags_new":"524288"}),
+        ),
+        http("GET /users/@me", 200, json!({"id":"42","bot":true})),
+        channel("81", "80", "denied"),
+        perms("81", 0),
+        app(),
+        http("GET /channels/82", 403, Value::Null),
+        Step("GET /channels/83".into(), Reply::Stall),
+        app(),
+        channel("83", "80", "ok"),
+        perms("83", HISTORY),
+        http("GET /channels/84", 404, Value::Null),
+    ])
+    .await;
+    let command = "discord.list_channels";
+    let first = peer.call(command, json!({"limit":1})).await;
+    assert_eq!(
+        first,
+        json!({"channels":[], "next_cursor":"channels:offset:1"})
+    );
+    let second = peer
+        .discord
+        .invoke(
+            command,
+            &json!({"cursor":first["next_cursor"]}),
+            Duration::from_millis(200),
+        )
+        .await;
+    assert_eq!(
+        second,
+        json!({"channels":[], "next_cursor":"channels:offset:2"})
+    );
+    let third = peer
+        .call(command, json!({"cursor":second["next_cursor"]}))
+        .await;
+    assert_eq!(
+        third,
+        json!({"channels":[{"channel_id":"83","name":"ok"}], "next_cursor":null})
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn history_advances_across_withheld_rows_and_orders_each_page() {
+    let mut steps = vec![];
+    for (suffix, messages) in [
+        (
+            "",
+            vec![
+                message("106", "newest"),
+                message("105", "older"),
+                message("104", "private"),
+            ],
+        ),
+        (
+            "&before=105",
+            vec![
+                message("104", "private"),
+                message("103", "private"),
+                message("102", "ok"),
+            ],
+        ),
+        (
+            "&before=103",
+            vec![message("102", "ok"), message("101", "ok")],
+        ),
+    ] {
+        steps.extend(scopes());
+        steps.push(http(
+            &format!("GET /channels/81/messages?limit=3{suffix}"),
+            200,
+            json!(messages),
+        ));
+    }
+    let peer = Peer::new(steps).await;
+    let mut args = json!({"channel_id":"81","limit":2});
+    for expected in [vec!["105", "106"], vec![], vec!["101", "102"]] {
+        let page = peer.call("discord.read", args.clone()).await;
+        let ids: Vec<_> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["message_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(args["cursor"], Value::Null);
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn overflowing_row_starts_the_next_page() {
+    let big = "😀".repeat(3500);
+    let mut steps = Vec::from(scopes());
+    steps.push(http(
+        "GET /channels/81/messages?limit=21",
+        200,
+        json!([message("102", &big), message("101", &big)]),
+    ));
+    steps.extend(scopes());
+    steps.push(http(
+        "GET /channels/81/messages?limit=21&before=102",
+        200,
+        json!([message("101", &big)]),
+    ));
+    let peer = Peer::new(steps).await;
+    let mut args = json!({"channel_id":"81"});
+    for id in ["102", "101"] {
+        let page = peer.call("discord.read", args.clone()).await;
+        assert!(ascii_json_len(&page) <= PAGE_BYTES);
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["message_id"], id);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(args["cursor"], Value::Null);
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn empty_history_requires_permission_and_http_errors_fail_closed() {
+    let mut steps = vec![];
+    for bits in [1 << 10, HISTORY] {
+        steps.extend(scopes());
+        steps.push(http("GET /channels/81/messages?limit=21", 200, json!([])));
+        steps.push(perms("81", bits));
+    }
+    steps.extend(scopes());
+    steps.push(http(
+        "GET /channels/81/messages?limit=21",
+        500,
+        json!({"message":"private"}),
+    ));
+    let peer = Peer::new(steps).await;
+    for expected in [
+        Failure::Forbidden.response(),
+        page("messages", vec![], None),
+        Failure::Unavailable.response(),
+    ] {
+        assert_eq!(
+            peer.call("discord.read", json!({"channel_id":"81"})).await,
+            expected
+        );
+    }
+    peer.finish().await;
+}
+
+fn react_args(emoji: &str) -> Value {
+    json!({"channel_id":"81","message_id":"101","emoji":emoji})
+}
+
+fn target(m: Value) -> Step {
+    http("GET /channels/81/messages/101", 200, m)
+}
+
+#[tokio::test]
+async fn requires_content_access_and_a_visible_target_before_put() {
+    let mut steps = vec![
+        http("GET /applications/@me", 200, json!({"id":"42","flags":0})),
+        http("GET /applications/@me", 200, json!({"id":"42","flags":0})),
+    ];
+    for m in [message("101", "private handoff"), message("102", "other")] {
+        steps.extend(scopes());
+        steps.push(target(m));
+    }
+    let peer = Peer::new(steps).await;
+    assert_eq!(
+        peer.call("discord.read", json!({"channel_id":"81"})).await,
+        Failure::Unavailable.response()
+    );
+    for failure in [Failure::Unavailable, Failure::Filtered, Failure::Forbidden] {
+        assert_eq!(
+            peer.call("discord.react", react_args("👍")).await,
+            failure.response()
+        );
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn invalid_input_and_unavailable_recovery_make_no_requests() {
+    let peer = Peer::new(vec![]).await;
+    for s in ["x", "..", "🏃🍎", "a/b:1", "yes:0", "name:1?x"] {
+        assert_eq!(
+            peer.call("discord.react", react_args(s)).await,
+            Failure::Invalid.response()
+        );
+    }
+    assert_eq!(
+        peer.call("discord.react", react_args("private:123")).await,
+        Failure::Filtered.response()
+    );
+    for args in [
+        json!({"limit":51}),
+        json!({"limit":0}),
+        json!({"limit":1.5}),
+        json!({"cursor":"history:80:81:101"}),
+    ] {
+        assert_eq!(
+            peer.call("discord.list_channels", args).await,
+            Failure::Invalid.response()
+        );
+    }
+    for cursor in ["channels:81", "history:80:82:101", "history:99:81:101"] {
+        assert_eq!(
+            peer.call("discord.read", json!({"channel_id":"81","cursor":cursor}))
+                .await,
+            Failure::Invalid.response()
+        );
+    }
+    assert_eq!(
+        peer.call("discord.read", json!({"channel_id":"85"})).await,
+        Failure::Forbidden.response()
+    );
+    assert_eq!(
+        peer.call("discord.read", json!({"channel_id":"81","reply_to":"101"}))
+            .await,
+        Failure::Unavailable.response()
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn puts_encoded_emoji_and_distinguishes_denial_from_lost_response() {
+    const CUSTOM: &str = "PUT /channels/81/messages/101/reactions/yes%3A123/@me";
+    const THUMB: &str = "PUT /channels/81/messages/101/reactions/%F0%9F%91%8D/@me";
+    let mut steps = vec![];
+    for (line, reply) in [
+        (CUSTOM, Reply::Http(204, Value::Null)),
+        (THUMB, Reply::Http(403, json!({"message":"private"}))),
+        (THUMB, Reply::Disconnect),
+        (THUMB, Reply::Http(403, Value::Null)),
+    ] {
+        steps.extend(scopes());
+        steps.push(target(message("101", "allowed")));
+        steps.push(Step(line.into(), reply));
+    }
+    let peer = Peer::new(steps).await;
+    assert_eq!(
+        peer.call("discord.react", react_args("yes:123")).await,
+        json!({"state":"reacted","channel_id":"81","message_id":"101","emoji":"yes:123"})
+    );
+    assert_eq!(
+        peer.call("discord.react", react_args("👍")).await,
+        Failure::Forbidden.response()
+    );
+    assert_eq!(
+        peer.call("discord.react", react_args("👍")).await,
+        json!({"state":"unknown"})
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn recheck_can_confirm_lost_put_without_a_second_write() {
+    let mut m = message("101", "ok");
+    let mut steps = Vec::from(scopes());
+    steps.push(target(m.clone()));
+    steps.push(Step(
+        "PUT /channels/81/messages/101/reactions/yes%3A123/@me".into(),
+        Reply::Disconnect,
+    ));
+    steps.extend(scopes());
+    m["reactions"] = json!([{"emoji":{"id":"123","name":"new_name"},"me":true}]);
+    steps.push(target(m));
+    let peer = Peer::new(steps).await;
+    assert_eq!(
+        peer.call("discord.react", react_args("yes:123")).await["state"],
+        "reacted"
+    );
+    assert!(valid_emoji("👩🏾‍🔧"));
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn rate_limits_respect_budget_and_timeout_after_put_is_unknown() {
+    let mut steps = vec![http(
+        "GET /applications/@me",
+        429,
+        json!({"retry_after":0.001}),
+    )];
+    steps.extend(scopes());
+    steps.push(target(message("101", "ok")));
+    steps.push(http(
+        "PUT /channels/81/messages/101/reactions/yes%3A123/@me",
+        429,
+        json!({"retry_after":9999}),
+    ));
+    steps.extend(scopes());
+    steps.push(target(message("101", "ok")));
+    steps.push(Step(
+        "PUT /channels/81/messages/101/reactions/yes%3A123/@me".into(),
+        Reply::Stall,
+    ));
+    let peer = Peer::new(steps).await;
+    assert_eq!(
+        peer.call("discord.react", react_args("yes:123")).await,
+        Failure::Unavailable.response()
+    );
+    assert_eq!(
+        peer.discord
+            .invoke(
+                "discord.react",
+                &react_args("yes:123"),
+                Duration::from_millis(300)
+            )
+            .await,
+        json!({"state":"unknown"})
+    );
+    peer.finish().await;
+}
