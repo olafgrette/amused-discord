@@ -1,4 +1,5 @@
 use crate::config::{Config, Route, valid_id};
+use crate::journal::Journal;
 use crate::message::{ascii_json_len, project};
 use anyhow::anyhow;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderMap, HeaderValue, RETRY_AFTER};
@@ -9,6 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+mod mutation;
+mod recovery;
+mod send;
+
+use crate::now_seconds;
+
 const API: &str = "https://discord.com/api/v10";
 const PAGE_BYTES: usize = 64 * 1024;
 const REST_BYTES: usize = 16 * 1024 * 1024;
@@ -17,6 +24,7 @@ pub struct Discord {
     client: Client,
     config: Arc<Config>,
     base: String,
+    mutation_lock: tokio::sync::Mutex<()>,
 }
 
 pub(crate) enum DeliveryView {
@@ -141,21 +149,45 @@ impl Discord {
             client,
             config,
             base: API.into(),
+            mutation_lock: tokio::sync::Mutex::new(()),
         })
     }
 
     pub async fn invoke(&self, command: &str, args: &Value, budget: Duration) -> Value {
+        self.invoke_with_journal(None, command, args, budget).await
+    }
+
+    pub async fn invoke_with_journal(
+        &self,
+        journal: Option<&Journal>,
+        command: &str,
+        args: &Value,
+        budget: Duration,
+    ) -> Value {
         let Some(deadline) = Instant::now().checked_add(budget) else {
             return Failure::Invalid.response();
         };
+        if !args.is_object() {
+            return Failure::Invalid.response();
+        }
+        if Instant::now() >= deadline {
+            return Failure::Unavailable.response();
+        }
+        // Write handlers own the deadline so cancellation cannot erase the
+        // distinction between a definite refusal and an ambiguous write.
+        if matches!(command, "discord.send" | "discord.edit" | "discord.delete") {
+            let Some(journal) = journal else {
+                return Failure::Unavailable.response();
+            };
+            let result = if command == "discord.send" {
+                self.send_text(journal, args, deadline).await
+            } else {
+                self.change_post(journal, command, args, deadline).await
+            };
+            return self.receipt_view(result);
+        }
         let mut possible_write = false;
         let run = async {
-            if Instant::now() >= deadline {
-                return Err(Failure::Unavailable);
-            }
-            if !args.is_object() {
-                return Err(Failure::Invalid);
-            }
             match command {
                 "discord.list_channels" => {
                     self.list(
@@ -165,11 +197,18 @@ impl Discord {
                     .await
                 }
                 "discord.read" => {
-                    self.read(
-                        ReadArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
-                        deadline,
-                    )
-                    .await
+                    let read = ReadArgs::deserialize(args).map_err(|_| Failure::Invalid)?;
+                    if let Some(parent) = read.reply_to {
+                        self.recovery_page(
+                            journal.ok_or(Failure::Unavailable)?,
+                            read,
+                            parent,
+                            deadline,
+                        )
+                        .await
+                    } else {
+                        self.read(read, deadline).await
+                    }
                 }
                 "discord.react" => {
                     self.react(
@@ -220,8 +259,7 @@ impl Discord {
                 .as_str()
                 .filter(|id| valid_id(id))
                 .ok_or(Failure::Invalid)?;
-            let path = format!("/channels/{}/messages/{id}", route.channel_id);
-            let raw = match self.get(&path, deadline).await {
+            let raw = match self.get_message(route, id, deadline).await {
                 Err(Failure::Missing) => {
                     return Ok(DeliveryView::Withhold {
                         state: "deleted",
@@ -243,7 +281,7 @@ impl Discord {
                 });
             }
             let edited_at = crate::message::timestamp(&raw["edited_timestamp"]).map(str::to_owned);
-            let needs_pixels = queued["event"] != "posted" && crate::intake::has_image(&raw);
+            let needs_pixels = raw["author"]["id"] != bot && crate::intake::has_image(&raw);
             let fresh = if needs_pixels {
                 None
             } else {
@@ -335,6 +373,33 @@ impl Discord {
     }
 
     async fn get(&self, path: &str, deadline: Instant) -> Result<Value> {
+        let response = self.get_response(path, deadline).await?;
+        if response.status() == StatusCode::OK {
+            read_json(response, REST_BYTES).await
+        } else {
+            Err(Failure::from_status(response.status()))
+        }
+    }
+
+    /// A disappeared route or a proxy's 404 cannot establish that the message
+    /// was deleted. Only Discord's Unknown Message error supports a tombstone.
+    async fn get_message(&self, route: &Route, id: &str, deadline: Instant) -> Result<Value> {
+        let path = format!("/channels/{}/messages/{id}", route.channel_id);
+        let response = self.get_response(&path, deadline).await?;
+        match response.status() {
+            StatusCode::OK => read_json(response, REST_BYTES).await,
+            StatusCode::NOT_FOUND => {
+                if read_json(response, 4096).await?["code"] == 10008 {
+                    Err(Failure::Missing)
+                } else {
+                    Err(Failure::Unavailable)
+                }
+            }
+            status => Err(Failure::from_status(status)),
+        }
+    }
+
+    async fn get_response(&self, path: &str, deadline: Instant) -> Result<Response> {
         loop {
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable);
@@ -345,11 +410,10 @@ impl Discord {
                 .send()
                 .await
                 .map_err(|_| Failure::Unavailable)?;
-            match response.status() {
-                StatusCode::OK => return read_json(response, REST_BYTES).await,
-                StatusCode::TOO_MANY_REQUESTS => rate_limit_wait(response, deadline).await?,
-                status => return Err(Failure::from_status(status)),
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                return Ok(response);
             }
+            rate_limit_wait(response, deadline).await?;
         }
     }
 
@@ -398,7 +462,7 @@ impl Discord {
         channel: &Value,
         bot: &str,
         deadline: Instant,
-    ) -> Result<()> {
+    ) -> Result<u128> {
         let id = channel["id"].as_str().ok_or(Failure::Unavailable)?;
         let perms = self
             .get(
@@ -418,7 +482,7 @@ impl Discord {
             needed |= CONNECT;
         }
         (bits & needed == needed)
-            .then_some(())
+            .then_some(bits)
             .ok_or(Failure::Forbidden)
     }
 
@@ -484,9 +548,6 @@ impl Discord {
 
     async fn read(&self, args: ReadArgs<'_>, deadline: Instant) -> Result<Value> {
         let route = self.route(args.channel_id)?;
-        if args.reply_to.is_some() {
-            return Err(Failure::Unavailable);
-        }
         let limit = page_limit(args.limit)?;
         let prefix = format!("history:{}:{}:", route.guild_id, route.channel_id);
         let before = position(args.cursor, &prefix)?;

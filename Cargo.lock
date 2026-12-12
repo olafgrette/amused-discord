@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "amused-sdk",
  "anyhow",
+ "base64 0.22.1",
  "emojis",
  "fs2",
  "futures-util",

@@ -211,23 +211,54 @@ impl Intake<'_> {
             eprintln!("Discord message {message_id} {state}");
             if update {
                 self.invalidate(message_id, author, raw, state)?;
+            } else if state == "filtered" && author == Some(self.bot_id) {
+                // A blocked caption cannot hide positive evidence of a POST.
+                // Verify the Discord identity and reference with the usual projection.
+                let mut identity = raw.clone();
+                identity["content"] = "".into();
+                if let Some(verified) =
+                    project(&identity, self.route, None, self.bot_id, self.config)
+                {
+                    let receipt = json!({"event":"posted", "context_state":"filtered",
+                        "guild_id":self.route.guild_id, "channel_id":self.route.channel_id, "message_id":message_id,
+                        "author_id":self.bot_id, "reply_to":verified["reply_to"]});
+                    self.record_post(raw, &receipt)?;
+                }
             }
             return Ok(());
         };
         // Own-post receipts are descriptor-only by design. An edited message
         // can invalidate a previously delivered text draft even if we hold it.
-        if (update || body["event"] != "posted") && has_image(raw) {
+        if body["author_id"] != self.bot_id && has_image(raw) {
             eprintln!("Discord message {message_id} held for image delivery");
             if update && self.journal.author(self.route, message_id)?.is_some() {
                 self.invalidate(message_id, author, raw, "unavailable")?;
             }
             return Ok(());
         }
+        if !update && body["event"] == "posted" {
+            return self.record_post(raw, &body);
+        }
         let revision = author_revision(raw, body["reply_to"].as_str());
         if update {
             body["event"] = "update".into();
         }
         self.journal.enqueue(self.route, &revision, &body, self.now)
+    }
+
+    fn record_post(&self, raw: &Value, body: &Value) -> Result<()> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let send_id = raw["nonce"]
+            .as_str()
+            .filter(|nonce| nonce.len() == 22)
+            .and_then(|nonce| URL_SAFE_NO_PAD.decode(nonce).ok())
+            .and_then(|bytes| uuid::Uuid::from_slice(&bytes).ok())
+            .map(|uuid| uuid.to_string());
+        let revision = author_revision(raw, body["reply_to"].as_str());
+        self.journal
+            .record_post(self.route, &revision, body, send_id.as_deref(), self.now)?;
+        Ok(())
     }
 
     async fn edit(&self, patch: &Value, message_id: &str) -> Result<()> {

@@ -4,6 +4,7 @@ use crate::{
     gateway::{self, Dispatch, GatewayControl},
     intake,
     journal::{Delivery, Journal},
+    now_seconds as unix_seconds,
 };
 use amused_sdk::{
     BoxFuture, ChatSendError, Client, CommandSpec, Connection, InvokeRequest, ParamSpec, Provider,
@@ -31,6 +32,7 @@ const COMMAND_TIMEOUT_MS: u64 = 30_000;
 
 struct ProviderSession {
     discord: Arc<Discord>,
+    journal: Arc<Journal>,
     skill_installed: Arc<AtomicBool>,
 }
 
@@ -50,7 +52,50 @@ fn catalog() -> ProviderDescription {
     let mut read =
         CommandSpec::new("Read a page of filtered channel history, oldest first within the page.");
     read.required.insert("channel_id".into(), channel.clone());
-    read.optional = BTreeMap::from([("cursor".into(), cursor), ("limit".into(), limit)]);
+    let parent = ParamSpec::new(
+        "string",
+        "Discord ID of the live human message being answered.",
+    );
+    let message = ParamSpec::new(
+        "string",
+        "Discord ID of a recorded bot post in this channel.",
+    );
+    let text = ParamSpec::new("string", "Reply text, up to 2,000 characters.");
+    read.optional = BTreeMap::from([
+        ("cursor".into(), cursor),
+        ("limit".into(), limit),
+        (
+            "reply_to".into(),
+            ParamSpec::new(
+                "string",
+                "Return the trigger and its journaled reply attempts and posts.",
+            ),
+        ),
+    ]);
+    let mut send = CommandSpec::new(
+        "Post one text reply. Look up an uncertain result with discord.read and reply_to.",
+    );
+    send.required = BTreeMap::from([
+        ("channel_id".into(), channel.clone()),
+        ("reply_to".into(), parent),
+        (
+            "send_id".into(),
+            ParamSpec::new("string", "Stable UUID for this logical reply."),
+        ),
+        ("text".into(), text.clone()),
+    ]);
+    let mut edit =
+        CommandSpec::new("Edit the text of a recorded bot post and preserve its attachments.");
+    edit.required = BTreeMap::from([
+        ("channel_id".into(), channel.clone()),
+        ("message_id".into(), message.clone()),
+        ("text".into(), text),
+    ]);
+    let mut delete = CommandSpec::new("Delete a recorded bot post in this channel.");
+    delete.required = BTreeMap::from([
+        ("channel_id".into(), channel.clone()),
+        ("message_id".into(), message),
+    ]);
     let mut react = CommandSpec::new("Add one normal reaction as the bot to a visible message.");
     react.required = BTreeMap::from([
         ("channel_id".into(), channel),
@@ -66,7 +111,14 @@ fn catalog() -> ProviderDescription {
             ),
         ),
     ]);
-    for spec in [&mut channels, &mut read, &mut react] {
+    for spec in [
+        &mut channels,
+        &mut read,
+        &mut react,
+        &mut send,
+        &mut edit,
+        &mut delete,
+    ] {
         spec.timeout_ms = Some(COMMAND_TIMEOUT_MS);
     }
     ProviderDescription {
@@ -74,6 +126,9 @@ fn catalog() -> ProviderDescription {
             ("discord.list_channels".into(), channels),
             ("discord.read".into(), read),
             ("discord.react".into(), react),
+            ("discord.send".into(), send),
+            ("discord.edit".into(), edit),
+            ("discord.delete".into(), delete),
         ]),
     }
 }
@@ -94,10 +149,7 @@ impl Provider for ProviderSession {
             if !self.skill_installed.load(Ordering::Acquire) {
                 return Ok(json!({"state":"refused","reason":"unavailable"}));
             }
-            if !matches!(
-                request.command.as_str(),
-                "discord.read" | "discord.list_channels" | "discord.react"
-            ) {
+            if !COMMAND_NAMES.contains(&request.command.as_str()) {
                 return Err(RpcError::new(-32601, "unknown Discord command"));
             }
             let timeout = Duration::from_millis(
@@ -110,7 +162,12 @@ impl Provider for ProviderSession {
             let work_budget = timeout - (timeout / 10).min(Duration::from_millis(100));
             Ok(self
                 .discord
-                .invoke(&request.command, &request.args, work_budget)
+                .invoke_with_journal(
+                    Some(&self.journal),
+                    &request.command,
+                    &request.args,
+                    work_budget,
+                )
                 .await)
         })
     }
@@ -124,6 +181,7 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
         socket,
         ProviderSession {
             discord: bridge.discord.clone(),
+            journal: bridge.journal.clone(),
             skill_installed: ready.clone(),
         },
     )
@@ -172,12 +230,14 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
 
 const HEADER: &str = "Discord event. Use the amused-discord skill.";
 
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock before Unix epoch")
-        .as_secs() as i64
-}
+const COMMAND_NAMES: [&str; 6] = [
+    "discord.list_channels",
+    "discord.read",
+    "discord.react",
+    "discord.send",
+    "discord.edit",
+    "discord.delete",
+];
 
 #[derive(Debug)]
 struct JournalFailure;
@@ -238,7 +298,7 @@ fn catalog_ready(status: &Value) -> bool {
     status["registered"] == true
         && status["catalog"]["synchronized"] == true
         && names.is_some_and(|names| {
-            ["discord.list_channels", "discord.read", "discord.react"]
+            COMMAND_NAMES
                 .iter()
                 .all(|name| names.iter().any(|item| item.as_str() == Some(name)))
         })
@@ -345,7 +405,8 @@ impl Bridge {
             backoff = Duration::from_secs(1);
             body["is_owner_message"] =
                 (body["author_id"].as_str() == Some(&self.config.owner_user_id)).into();
-            if let Some(parent) = body["reply_to"].as_str()
+            if body.get("text").is_some()
+                && let Some(parent) = body["reply_to"].as_str()
                 && let Some(state) = self
                     .journal
                     .parent_state(route, parent)
@@ -356,7 +417,7 @@ impl Bridge {
             let text = format!("{HEADER}\n{}", serde_json::to_string(&body)?);
             if !self
                 .journal
-                .claim(route, item.id, unix_seconds())
+                .claim_item(route, &item, unix_seconds())
                 .context(JournalFailure)?
             {
                 continue;

@@ -374,6 +374,120 @@ async fn requires_content_access_and_a_visible_target_before_put() {
 }
 
 #[tokio::test]
+async fn only_discord_unknown_message_confirms_a_deletion() {
+    let path = "GET /channels/81/messages/100";
+    let peer = Peer::new(vec![
+        http(path, 404, json!({"code":10003})),
+        http(path, 404, json!({"code":10008})),
+    ])
+    .await;
+    let route = &peer.discord.config.routes["81"];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        peer.discord.get_message(route, "100", deadline).await,
+        Err(Failure::Unavailable)
+    ));
+    assert!(matches!(
+        peer.discord.get_message(route, "100", deadline).await,
+        Err(Failure::Missing)
+    ));
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_pages_fit_with_large_escaped_text_and_refilter_old_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let stamp: String = rusqlite::Connection::open_in_memory()
+        .unwrap()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut parent = message("100", &"😀".repeat(3900));
+    parent["timestamp"] = stamp.as_str().into();
+    let mut calls = vec![];
+    calls.extend(scopes());
+    calls.push(perms("81", HISTORY));
+    calls.push(http("GET /channels/81/messages/100", 200, parent.clone()));
+    calls.extend(scopes());
+    calls.push(perms("81", HISTORY));
+    let peer = Peer::new(calls).await;
+    let route = &peer.discord.config.routes["81"];
+    let projected = project(&parent, route, None, "42", &peer.discord.config).unwrap();
+    journal
+        .enqueue(
+            route,
+            &crate::intake::author_revision(&parent, None),
+            &projected,
+            now_seconds(),
+        )
+        .unwrap();
+    for (id, text) in [
+        ("101", "😀".repeat(2000)),
+        (
+            "102",
+            "private caption from an earlier configuration".to_string(),
+        ),
+    ] {
+        let post = json!({"v":1, "event":"posted","guild_id":"80","channel_id":"81","message_id":id,
+            "reply_to":"100","author_id":"42","author_is_bot":true,"type":19,"timestamp":stamp,
+            "text":text,"attachments":[{"id":"500","filename":"private filename"}]});
+        journal
+            .record_post(route, id, &post, None, now_seconds())
+            .unwrap();
+    }
+    let mut args = json!({"channel_id":"81","reply_to":"100"});
+    let first = peer
+        .discord
+        .invoke_with_journal(
+            Some(&journal),
+            "discord.read",
+            &args,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(first["trigger"]["state"], "active");
+    assert_eq!(first["entries"], json!([]));
+    assert!(ascii_json_len(&first) <= PAGE_BYTES);
+    args["cursor"] = first["next_cursor"]
+        .as_str()
+        .expect("continuation after trigger")
+        .into();
+    let mut wrong_parent = args.clone();
+    wrong_parent["reply_to"] = "99".into();
+    assert_eq!(
+        peer.discord
+            .invoke_with_journal(
+                Some(&journal),
+                "discord.read",
+                &wrong_parent,
+                Duration::from_secs(2)
+            )
+            .await,
+        Failure::Invalid.response()
+    );
+    let next = peer
+        .discord
+        .invoke_with_journal(
+            Some(&journal),
+            "discord.read",
+            &args,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert!(next.get("trigger").is_none());
+    assert!(ascii_json_len(&next) <= PAGE_BYTES);
+    assert_eq!(next["entries"][0]["message_id"], "101");
+    assert_eq!(next["entries"][1]["context_state"], "filtered");
+    assert!(next["entries"][1].get("text").is_none());
+    assert!(next["entries"][1].get("attachments").is_none());
+    assert!(next["next_cursor"].is_null());
+    assert!(!next.to_string().contains("private"));
+    peer.finish().await;
+}
+
+#[tokio::test]
 async fn invalid_input_and_unavailable_recovery_make_no_requests() {
     let peer = Peer::new(vec![]).await;
     for s in ["x", "..", "🏃🍎", "a/b:1", "yes:0", "name:1?x"] {

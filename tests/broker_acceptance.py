@@ -7,11 +7,15 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit, parse_qs
+from uuid import UUID
+from base64 import urlsafe_b64encode
 
 from amused.broker import serve_local
 from amused.host import Host
@@ -21,7 +25,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMANDS = {"discord.list_channels", "discord.read", "discord.react"}
+COMMANDS = {"discord.list_channels", "discord.read", "discord.react", "discord.send", "discord.edit", "discord.delete"}
 SESSIONS = {
     "8100": "502975d7-ae79-4320-b154-5af11414b775",
     "8101": "397b44dc-8994-4bb1-83c6-e090e25dea13",
@@ -46,6 +50,8 @@ class DiscordPeer:
         self.denied = asyncio.Event()
         self.messages = {}
         self.before_fetch = {}
+        self.posts = []
+        self.lose_post_response = False
 
     async def websocket(self, ws):
         await ws.send(json.dumps({"op": 10, "d": {"heartbeat_interval": 500}}))
@@ -74,6 +80,9 @@ class DiscordPeer:
             self.messages[key] = self.messages.get(key, {}) | msg
         elif kind == "MESSAGE_DELETE":
             self.messages.pop(key, None)
+        await self.gateway_event(ws, kind, msg)
+
+    async def gateway_event(self, ws, kind, msg):
         self.seq += 1
         await ws.send(json.dumps({"op": 0, "s": self.seq, "t": kind, "d": msg}))
 
@@ -82,9 +91,14 @@ class DiscordPeer:
 
     async def rest(self, reader, writer):
         headers = (await reader.readuntil(b"\r\n\r\n")).decode()
-        method, path, _ = headers.split("\r\n", 1)[0].split()
+        method, target, _ = headers.split("\r\n", 1)[0].split()
+        path = urlsplit(target).path
+        query = parse_qs(urlsplit(target).query)
+        fields = dict(line.lower().split(": ", 1) for line in headers.split("\r\n")[1:] if ": " in line)
+        length = int(fields.get("content-length", 0))
+        payload = json.loads(await reader.readexactly(length)) if length else {}
         status, body = 200, {}
-        if method != "GET" or "authorization: bot offline.fixture" not in headers.lower():
+        if "authorization: bot offline.fixture" not in headers.lower():
             status = 401
         elif path == "/applications/@me":
             body = {"bot": {"id": "42"}, "flags": 1 << 19}
@@ -95,18 +109,48 @@ class DiscordPeer:
             elif path == f"/channels/{channel}/permissions/member/42":
                 if channel in self.revoked:
                     self.denied.set()
-                body = {"permissions": str(0 if channel in self.revoked else (1 << 10 | 1 << 16))}
+                body = {"permissions": str(0 if channel in self.revoked else (1 << 10 | 1 << 11 | 1 << 16))}
+            elif path == f"/channels/{channel}/messages" and method == "GET":
+                after = int(query["after"][0])
+                count = int(query["limit"][0])
+                rows = [msg for (ch, msg_id), msg in self.messages.items() if ch == channel and int(msg_id) > after]
+                body = sorted(rows, key=lambda msg: int(msg["id"]))[:count][::-1]
+            elif path == f"/channels/{channel}/messages" and method == "POST":
+                ref = payload["message_reference"]
+                assert ref["fail_if_not_exists"] and payload["enforce_nonce"]
+                assert payload["allowed_mentions"]["parse"] == [] and not payload["allowed_mentions"].get("replied_user", False)
+                parent = self.messages[(channel, ref["message_id"])]
+                msg_id = str(1 + max(int(key[1]) for key in self.messages))
+                body = dict(parent, id=msg_id, author={"id": "42", "bot": True}, content=payload["content"], type=19,
+                            nonce=payload["nonce"], message_reference={"channel_id": channel, "message_id": parent["id"]},
+                            referenced_message=parent, edited_timestamp=None, mentions=[], attachments=[], embeds=[],
+                            timestamp=datetime.now(timezone.utc).isoformat())
+                self.messages[channel, msg_id] = body
+                self.posts.append(body.copy())
+                if self.lose_post_response:
+                    self.lose_post_response = False
+                    writer.close()
+                    await writer.wait_closed()
+                    return
             elif path.startswith(f"/channels/{channel}/messages/"):
                 key = (channel, path.split("/")[-1])
                 if hook := self.before_fetch.pop(key, None):
                     hook()
                 body = self.messages.get(key, {})
-                status = 200 if body else 404
+                if not body:
+                    status, body = 404, {"code": 10008, "message": "Unknown Message"}
+                elif method == "PATCH":
+                    assert payload["allowed_mentions"]["parse"] == []
+                    body = dict(body, content=payload["content"], edited_timestamp=datetime.now(timezone.utc).isoformat())
+                    self.messages[key] = body
+                elif method == "DELETE":
+                    del self.messages[key]
+                    status = 204
             else:
                 status = 404
         else:
             status = 404
-        data = json.dumps(body).encode()
+        data = b"" if status == 204 else json.dumps(body).encode()
         writer.write(f"HTTP/1.1 {status} test\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
         await writer.drain()
         writer.close()
@@ -118,8 +162,11 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         binary = await asyncio.to_thread(test_binary)
         peer = DiscordPeer()
         rest = await asyncio.start_server(peer.rest, "127.0.0.1", 0)
-        async with rest, serve(peer.websocket, "127.0.0.1", 0) as gateway, asyncio.timeout(65):
-            with tempfile.TemporaryDirectory() as tmp:
+        async with rest, serve(peer.websocket, "127.0.0.1", 0) as gateway, asyncio.timeout(90):
+            # All three lifetimes must run the same binary, even if another
+            # Cargo invocation relinks the test target during the broker test.
+            with tempfile.TemporaryDirectory(dir=Path(binary).parent) as build, tempfile.TemporaryDirectory() as tmp:
+                binary = shutil.copy2(binary, build)
                 root = Path(tmp)
                 (root / "config.toml").write_text(
                     'bot_token = "offline.fixture"\nowner_user_id = "8300"\n'
@@ -224,6 +271,11 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 acknowledged = True
                 yield
 
+        async def invoke(name, **args):
+            result = await host.providers.invoke("discord." + name, args, time.monotonic() + 8, host.providers.commands())
+            self.assertIn("payload", result, result)
+            return result["payload"]
+
         epoch = int(time.time() * 1000 - 1420070400000) << 22
 
         def message(index, channel, text):
@@ -284,7 +336,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             peer.messages.pop(("8100", missing["id"]))
             peer.messages["8100", hidden["id"]] = dict(hidden, content="private-fixture",
                                                         edited_timestamp=datetime.now(timezone.utc).isoformat())
-            interrupted = message(7, "8100", "interrupted send")
+            interrupted = message(30, "8100", "interrupted send")
+            ambiguous = dict(channel_id="8100", reply_to=interrupted["id"],
+                             send_id="fb3706a8-65ff-4cfb-bc28-a034a05823e2", text="reply with lost HTTP receipt")
             async with process(killed=True) as (ws, proc):
                 for item in (owner, lost, pending, last):
                     await peer.create(ws, item)
@@ -299,6 +353,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                          (child["id"], {"state": state}))
                     await peer.create(ws, interrupted)
                     self.assertEqual((await chats.get())["message_id"], interrupted["id"])
+                    peer.lose_post_response = True
+                    self.assertEqual((await invoke("send", **ambiguous))["state"], "unknown")
+                    self.assertEqual(len(peer.posts), 1)
                     proc.kill()
                     await proc.wait()
                     held_ack.set()
@@ -326,9 +383,95 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((viewed["message_id"], viewed["event"], viewed["text"]),
                                      (before_edit["id"], "create", "current wording"))
                     await peer.dispatch(ws, "MESSAGE_UPDATE", rest_edit)
-                    fence = message(18, "8100", "after edit replay")
+                    fence = message(101, "8100", "after edit replay")
                     await peer.create(ws, fence)
                     self.assertEqual((await chats.get())["message_id"], fence["id"])
+                    self.assertEqual((await invoke("send", **ambiguous))["state"], "unknown")
+                    self.assertEqual(len(peer.posts), 1)
+                    own = peer.posts[0]
+                    nonce = urlsafe_b64encode(UUID(ambiguous["send_id"]).bytes).decode().rstrip("=")
+                    self.assertEqual(own["nonce"], nonce)
+                    await peer.create(ws, own)
+                    receipt = await chats.get()
+                    self.assertEqual((receipt["event"], receipt["message_id"], receipt["reply_to"]),
+                                     ("posted", own["id"], ambiguous["reply_to"]))
+                    settled = await invoke("send", **ambiguous)
+                    self.assertEqual((settled["state"], settled["message_id"], settled["text"]),
+                                     ("posted", own["id"], ambiguous["text"]))
+                    self.assertEqual(len(peer.posts), 1)
+                    page_args = dict(channel_id="8100", reply_to=interrupted["id"], limit=1)
+                    page = await invoke("read", **page_args)
+                    self.assertIn("trigger", page)
+                    entries = page["entries"].copy()
+                    while page["next_cursor"]:
+                        page = await invoke("read", cursor=page["next_cursor"], **page_args)
+                        self.assertNotIn("trigger", page)
+                        entries.extend(page["entries"])
+                    self.assertTrue(any(row.get("send_id") == ambiguous["send_id"] and row["state"] == "posted" for row in entries))
+                    self.assertTrue(any(row.get("message_id") == own["id"] for row in entries))
+
+                    ordinary = dict(channel_id="8100", reply_to=fence["id"], send_id="060d676a-3681-42c5-b9d8-1cd9ff3e07f7",
+                                    text="answer from Muse")
+                    posted = await invoke("send", **ordinary)
+                    self.assertEqual((posted["state"], posted["text"]), ("posted", ordinary["text"]))
+                    msg_id = posted["message_id"]
+                    self.assertEqual((await chats.get())["message_id"], msg_id)
+                    await peer.create(ws, peer.posts[-1])
+                    self.assertEqual((await invoke("send", **ordinary))["message_id"], msg_id)
+                    self.assertEqual(len(peer.posts), 2)
+                    conflict = await invoke("send", **(ordinary | {"text": "different answer"}))
+                    self.assertEqual(conflict["state"], "refused")
+                    denied = await invoke("edit", channel_id="8100", message_id=fence["id"], text="different answer")
+                    self.assertEqual(denied["state"], "refused")
+                    changed = await invoke("edit", channel_id="8100", message_id=msg_id, text="corrected answer")
+                    self.assertEqual((changed["state"], changed["text"]), ("edited", "corrected answer"))
+                    update = await chats.get()
+                    self.assertEqual((update["event"], update["message_id"], update["text"]), ("update", msg_id, "corrected answer"))
+                    for _ in range(2):
+                        gone = await invoke("delete", channel_id="8100", message_id=msg_id)
+                        self.assertEqual((gone["state"], gone["message_id"]), ("deleted", msg_id))
+                    deletion = await chats.get()
+                    self.assertEqual((deletion["event"], deletion["message_id"]), ("delete", msg_id))
+                    self.assertNotIn(("8100", msg_id), peer.messages)
+                    # Own captions use passive text and descriptors, including
+                    # after a PATCH and its Gateway echo on an existing image.
+                    art = dict(peer.posts[-1], id=str(int(msg_id) + 1), nonce=None,
+                               content="original caption", attachments=[{
+                                   "id": "620", "content_type": "image/png", "filename": "art.png", "size": 123,
+                               }])
+                    await peer.create(ws, art)
+                    self.assertEqual((await chats.get())["event"], "posted")
+                    changed = await invoke("edit", channel_id="8100", message_id=art["id"], text="new caption")
+                    self.assertEqual(changed["state"], "edited")
+                    updated = peer.messages["8100", art["id"]]
+                    await peer.dispatch(ws, "MESSAGE_UPDATE", dict(updated, mention_roles=[], mention_everyone=False, pinned=False))
+                    caption = await chats.get()
+                    self.assertEqual((caption["event"], caption["text"], caption["attachments"][0]["id"]),
+                                     ("update", "new caption", "620"))
+                    end = message(200, "8100", "last marker")
+                    await peer.create(ws, end)
+                    self.assertEqual((await chats.get())["message_id"], end["id"])
+                    # The Gateway can report a deletion before we see any
+                    # receipt for the POST. A replay must not resurrect its text.
+                    late = dict(channel_id="8100", reply_to=end["id"],
+                                send_id="bd455c50-6e97-411a-a263-030bb6687249", text="withdrawn answer")
+                    peer.lose_post_response = True
+                    self.assertEqual((await invoke("send", **late))["state"], "unknown")
+                    withdrawn_post = peer.posts[-1]
+                    await peer.dispatch(ws, "MESSAGE_DELETE", {"guild_id": "8000", "channel_id": "8100",
+                                                               "id": withdrawn_post["id"]})
+                    await peer.gateway_event(ws, "MESSAGE_CREATE", withdrawn_post)
+                    await peer.gateway_event(ws, "MESSAGE_CREATE", withdrawn_post)
+                    fence = message(220, "8100", "after receipt replay")
+                    await peer.create(ws, fence)
+                    identity = await chats.get()
+                    self.assertEqual((identity["event"], identity["message_id"], identity["reply_to"]),
+                                     ("posted", withdrawn_post["id"], end["id"]))
+                    self.assertNotIn("text", identity)
+                    self.assertEqual((await chats.get())["message_id"], fence["id"])
+                    receipt = await invoke("send", **late)
+                    self.assertEqual((receipt["state"], receipt["context_state"]), ("posted", "deleted"))
+                    self.assertEqual(len(peer.posts), 3)
                     self.assertTrue(chats.empty())
 
 

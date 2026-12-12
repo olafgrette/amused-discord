@@ -139,7 +139,7 @@ fn emoji(v: &Value, config: &Config) -> Option<Value> {
     (out.get("name").is_some_and(Value::is_string) || out["id"].is_string()).then_some(out)
 }
 
-fn attachment(v: &Value, config: &Config) -> Option<Value> {
+pub(crate) fn attachment(v: &Value, config: &Config) -> Option<Value> {
     let mut out = json!({"id": id(&v["id"])?});
     texts(
         &mut out,
