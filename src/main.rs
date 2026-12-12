@@ -1,40 +1,27 @@
-mod provider;
-
-use amused_discord::{
-    config::{Config, SKILL_FILE},
-    discord::Discord,
-};
+use amused_discord::{config::Config, provider};
 use anyhow::{Context, Result, bail};
-use std::{
-    env,
-    ffi::OsString,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    time::{Instant, sleep},
-};
+use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, sync::Arc};
 
-const USAGE: &str = "amused-discord [--config PATH] [--socket PATH]";
+const USAGE: &str = "amused-discord [--config PATH] [--socket PATH] [--state-dir PATH]";
 
 struct Options {
     config: PathBuf,
     socket: PathBuf,
+    state_dir: PathBuf,
 }
 
 fn options(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
     let mut options = Options {
         config: "/etc/amused-discord/config.toml".into(),
         socket: "/run/amused/control.sock".into(),
+        state_dir: "/var/lib/amused-discord".into(),
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let destination = match arg.to_str() {
             Some("--config") => &mut options.config,
             Some("--socket") => &mut options.socket,
+            Some("--state-dir") => &mut options.state_dir,
             Some("--help" | "-h") => return Ok(None),
             _ => bail!("unknown option ({USAGE})"),
         };
@@ -45,26 +32,6 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> 
         *destination = value.into();
     }
     Ok(Some(options))
-}
-
-async fn run(socket: &Path, discord: Arc<Discord>, skill_path: &str) {
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        let started = Instant::now();
-        let result = provider::serve(socket, discord.clone(), skill_path).await;
-        if started.elapsed() >= Duration::from_secs(60) {
-            backoff = Duration::from_secs(1);
-        }
-        match result {
-            Ok(()) => eprintln!(
-                "AMuseD disconnected. Reconnecting in {}s.",
-                backoff.as_secs()
-            ),
-            Err(err) => eprintln!("{err:#}. Reconnecting in {}s.", backoff.as_secs()),
-        }
-        sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
-    }
 }
 
 #[tokio::main]
@@ -88,14 +55,12 @@ async fn main() -> Result<ExitCode> {
             return Ok(ExitCode::from(78));
         }
     };
-    let skill_path = format!("{}/{SKILL_FILE}", config.muse_skills_dir);
-    let discord = Arc::new(Discord::new(config)?);
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    tokio::select! {
-        () = run(&options.socket, discord, &skill_path) => {}
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
+    match provider::run(config, &options.socket, &options.state_dir).await {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) if error.is::<amused_discord::gateway::GatewayConfigError>() => {
+            eprintln!("{error}");
+            Ok(ExitCode::from(78))
+        }
+        Err(error) => Err(error),
     }
-    Ok(ExitCode::SUCCESS)
 }

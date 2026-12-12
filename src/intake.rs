@@ -1,0 +1,311 @@
+//! Project live Discord messages before handing them to the delivery journal.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use toml::value::{Datetime, Offset};
+
+use crate::config::{Config, Route, valid_id};
+use crate::discord::Discord;
+use crate::gateway::Dispatch;
+use crate::journal::Journal;
+use crate::message::project;
+
+fn id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| valid_id(s))
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn poll_media(value: &Value) -> (Option<&str>, Option<&str>, Option<&str>) {
+    (
+        value["text"].as_str(),
+        value["emoji"]["id"].as_str(),
+        value["emoji"]["name"].as_str(),
+    )
+}
+
+fn edit_time(value: &Value) -> Option<String> {
+    let s = value.as_str()?;
+    let Ok(mut time) = s.parse::<Datetime>() else {
+        return Some(s.to_owned());
+    };
+    // Discord uses UTC. Its REST and Gateway spellings may differ in the
+    // zero offset or the number of trailing zeros in a fractional second.
+    if time.offset == Some(Offset::Custom { minutes: 0 }) {
+        time.offset = Some(Offset::Z);
+    }
+    Some(time.to_string())
+}
+
+/// Digest the unshortened author fields from a complete Gateway or REST
+/// message. `reply_to` is its verified, channel-local relation from projection.
+pub fn author_revision(raw: &Value, reply_to: Option<&str>) -> String {
+    let attachments: Vec<_> = items(&raw["attachments"])
+        .iter()
+        .map(|a| {
+            (
+                a["id"].as_str(),
+                a["filename"].as_str(),
+                a["description"].as_str(),
+            )
+        })
+        .collect();
+    let stickers: Vec<_> = items(&raw["sticker_items"])
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    let poll = &raw["poll"];
+    let definition = poll.as_object().map(|_| {
+        let answers: Vec<_> = items(&poll["answers"])
+            .iter()
+            .map(|a| (a["answer_id"].as_u64(), poll_media(&a["poll_media"])))
+            .collect();
+        (poll_media(&poll["question"]), answers)
+    });
+    let fields = (
+        edit_time(&raw["edited_timestamp"]),
+        raw["content"].as_str(),
+        attachments,
+        stickers,
+        definition,
+        reply_to,
+    );
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &fields).expect("serializing message fields into a digest");
+    format!("{:x}", digest.finalize())
+}
+
+/// Check source attachments before projection can omit filenames or truncate the list.
+pub(crate) fn has_image(raw: &Value) -> bool {
+    const IMAGE_EXTENSIONS: &[&str] = &[
+        "png", "jpg", "jpeg", "jfif", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff",
+        "svg", "ico", "apng", "jxl",
+    ];
+    items(&raw["attachments"]).iter().any(|a| {
+        let mime = a["content_type"].as_str().unwrap_or_default();
+        let suffix = a["filename"].as_str().and_then(|s| s.rsplit_once('.'));
+        mime.get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
+            || suffix.is_some_and(|(_, ext)| {
+                IMAGE_EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s))
+            })
+            || (mime.is_empty() && a["width"].is_u64() && a["height"].is_u64())
+    })
+}
+
+fn possible_edit(patch: &Value) -> bool {
+    [
+        "content",
+        "components",
+        "attachments",
+        "sticker_items",
+        "message_reference",
+    ]
+    .iter()
+    .any(|k| patch.get(k).is_some())
+        || !patch["edited_timestamp"].is_null()
+        || patch.get("poll").is_some_and(|p| {
+            p.is_null() || p.get("question").is_some() || p.get("answers").is_some()
+        })
+}
+
+// An update is a patch. Only use it as a replacement when it supplies the
+// required message fields used by projection. Optional fields may be absent.
+fn complete_update(raw: &Value) -> bool {
+    id(&raw["author"]["id"]).is_some()
+        && raw["author"].get("bot").is_none_or(Value::is_boolean)
+        && raw["type"].is_u64()
+        && raw["timestamp"].is_string()
+        && raw["content"].is_string()
+        && raw.get("edited_timestamp").is_some()
+        && raw["mention_everyone"].is_boolean()
+        && raw["pinned"].is_boolean()
+        && ["mentions", "mention_roles", "attachments", "embeds"]
+            .iter()
+            .all(|key| raw[key].is_array())
+}
+
+struct Intake<'a> {
+    config: &'a Config,
+    discord: &'a Discord,
+    journal: &'a Journal,
+    route: &'a Route,
+    bot_id: &'a str,
+    now: i64,
+}
+
+impl Intake<'_> {
+    fn delete(&self, message_id: &str) -> Result<()> {
+        // Discord's ID-only deletes can name a webhook or another withheld
+        // message. Only an admitted body in this chat establishes its origin.
+        if let Some(author) = self.journal.admitted_author(self.route, message_id)? {
+            self.minimal(message_id, Some(&author), None, "delete", None)
+        } else {
+            self.journal
+                .note_unseen_delete(self.route, message_id, self.now)
+        }
+    }
+
+    fn minimal(
+        &self,
+        message_id: &str,
+        author: Option<&str>,
+        state: Option<&str>,
+        revision: &str,
+        observed_edit: Option<&str>,
+    ) -> Result<()> {
+        let known = match author {
+            Some(a) => Some(a.to_owned()),
+            None => self.journal.author(self.route, message_id)?,
+        };
+        let mut body = json!({
+            "v":1, "event":if state.is_some() {"update"} else {"delete"},
+            "guild_id":self.route.guild_id, "channel_id":self.route.channel_id, "message_id":message_id,
+            "is_owner_message":known.as_deref() == Some(&self.config.owner_user_id)
+        });
+        if let Some(author) = known {
+            body["author_id"] = author.into();
+        }
+        if let Some(state) = state {
+            body["context_state"] = state.into();
+        }
+        self.journal
+            .enqueue_observed(self.route, revision, &body, observed_edit, self.now)
+    }
+
+    fn invalidate(
+        &self,
+        message_id: &str,
+        author: Option<&str>,
+        raw: &Value,
+        state: &str,
+    ) -> Result<()> {
+        let revision = format!("{state}:{}", author_revision(raw, None));
+        self.minimal(
+            message_id,
+            author,
+            Some(state),
+            &revision,
+            crate::message::timestamp(&raw["edited_timestamp"]),
+        )
+    }
+
+    fn message(&self, raw: &Value, message_id: &str, update: bool) -> Result<()> {
+        let author = id(&raw["author"]["id"]);
+        let Some(mut body) = project(raw, self.route, None, self.bot_id, self.config) else {
+            let state = if raw["content"]
+                .as_str()
+                .is_some_and(|s| self.config.inbound_text(s).is_none())
+            {
+                "filtered"
+            } else {
+                "unavailable"
+            };
+            eprintln!("Discord message {message_id} {state}");
+            if update {
+                self.invalidate(message_id, author, raw, state)?;
+            }
+            return Ok(());
+        };
+        // Own-post receipts are descriptor-only by design. An edited message
+        // can invalidate a previously delivered text draft even if we hold it.
+        if (update || body["event"] != "posted") && has_image(raw) {
+            eprintln!("Discord message {message_id} held for image delivery");
+            if update && self.journal.author(self.route, message_id)?.is_some() {
+                self.invalidate(message_id, author, raw, "unavailable")?;
+            }
+            return Ok(());
+        }
+        let revision = author_revision(raw, body["reply_to"].as_str());
+        if update {
+            body["event"] = "update".into();
+        }
+        self.journal.enqueue(self.route, &revision, &body, self.now)
+    }
+
+    async fn edit(&self, patch: &Value, message_id: &str) -> Result<()> {
+        if !possible_edit(patch) {
+            return Ok(());
+        }
+        if complete_update(patch) {
+            return self.message(patch, message_id, true);
+        }
+        // No raw base is kept across events or Gateway sessions. Refetch one
+        // current message, and never fill missing fields with old text.
+        let current = self.discord.fetch_live(self.route, message_id).await;
+        if let Ok(raw) = current
+            && raw["id"] == message_id
+            && raw["channel_id"] == self.route.channel_id
+            && raw
+                .get("guild_id")
+                .is_none_or(|g| g == &self.route.guild_id)
+        {
+            if !raw["webhook_id"].is_null() {
+                return Ok(());
+            }
+            return self.message(&raw, message_id, true);
+        }
+        eprintln!("Discord message {message_id} unavailable after edit");
+        self.invalidate(message_id, id(&patch["author"]["id"]), patch, "unavailable")
+    }
+}
+
+pub async fn run(
+    config: Arc<Config>,
+    discord: Arc<Discord>,
+    journal: Arc<Journal>,
+    mut rx: mpsc::Receiver<Dispatch>,
+) -> Result<()> {
+    while let Some(dispatch) = rx.recv().await {
+        let raw = &dispatch.data;
+        let Some(route) = raw["channel_id"]
+            .as_str()
+            .and_then(|c| config.routes.get(c))
+        else {
+            continue;
+        };
+        if raw["guild_id"] != route.guild_id
+            || !raw["webhook_id"].is_null()
+            || !valid_id(&dispatch.bot_id)
+        {
+            continue;
+        }
+        let intake = Intake {
+            config: &config,
+            discord: &discord,
+            journal: &journal,
+            route,
+            bot_id: &dispatch.bot_id,
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)?
+                .as_secs()
+                .try_into()?,
+        };
+        if dispatch.kind == "MESSAGE_DELETE_BULK" {
+            for message_id in items(&raw["ids"]).iter().filter_map(id) {
+                intake.delete(message_id)?;
+            }
+            continue;
+        }
+        let Some(message_id) = id(&raw["id"]) else {
+            continue;
+        };
+        match dispatch.kind.as_str() {
+            "MESSAGE_CREATE" => intake.message(raw, message_id, false)?,
+            "MESSAGE_UPDATE" => intake.edit(raw, message_id).await?,
+            "MESSAGE_DELETE" => intake.delete(message_id)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

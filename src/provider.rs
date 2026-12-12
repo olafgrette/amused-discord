@@ -1,9 +1,16 @@
-use amused_discord::discord::Discord;
+use crate::{
+    config::{Config, Route, SKILL_FILE},
+    discord::{DeliveryView, Discord},
+    gateway::{self, Dispatch, GatewayControl},
+    intake,
+    journal::{Delivery, Journal},
+};
 use amused_sdk::{
-    BoxFuture, Client, CommandSpec, Connection, InvokeRequest, ParamSpec, Provider,
+    BoxFuture, ChatSendError, Client, CommandSpec, Connection, InvokeRequest, ParamSpec, Provider,
     ProviderDescription, RpcError, TransferError, TransferOpenParams,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::try_join_all;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -12,7 +19,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    time::{Instant, sleep},
 };
 
 const SKILL: &[u8] = include_bytes!("../skills/amused-discord/SKILL.md");
@@ -107,12 +118,12 @@ impl Provider for ProviderSession {
 
 /// Each broker connection owns a fresh readiness flag. A prior VM upload cannot make
 /// a newly connected provider callable before that connection's upload is confirmed.
-pub async fn serve(socket: &Path, discord: Arc<Discord>, skill_path: &str) -> Result<()> {
+async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
     let ready = Arc::new(AtomicBool::new(false));
     let conn = Connection::connect_provider(
         socket,
         ProviderSession {
-            discord,
+            discord: bridge.discord.clone(),
             skill_installed: ready.clone(),
         },
     )
@@ -122,9 +133,12 @@ pub async fn serve(socket: &Path, discord: Arc<Discord>, skill_path: &str) -> Re
     if !client.hello().namespaces.contains("discord") {
         bail!("AMuseD denied the discord namespace");
     }
-    if !client.granted_operations().contains("vm.upload") {
-        bail!("AMuseD denied vm.upload for skill installation");
+    for op in ["vm.upload", "chat.send_text"] {
+        if !client.granted_operations().contains(op) {
+            bail!("AMuseD denied {op}");
+        }
     }
+    let skill_path = format!("{}/{SKILL_FILE}", bridge.config.muse_skills_dir);
     let params = TransferOpenParams::VmUploadOverwrite {
         vm_path: skill_path.to_owned(),
         expected_bytes: Some(SKILL.len() as u64),
@@ -140,7 +154,7 @@ pub async fn serve(socket: &Path, discord: Arc<Discord>, skill_path: &str) -> Re
             _ => anyhow!("AMuseD did not confirm the skill upload"),
         })?;
     if receipt.bytes != SKILL.len() as u64
-        || receipt.result.get("vm_path").and_then(Value::as_str) != Some(skill_path)
+        || receipt.result.get("vm_path").and_then(Value::as_str) != Some(skill_path.as_str())
     {
         bail!("AMuseD returned an inconsistent skill receipt");
     }
@@ -150,7 +164,361 @@ pub async fn serve(socket: &Path, discord: Arc<Discord>, skill_path: &str) -> Re
         .await
         .context("AMuseD catalog notification failed")?;
     eprintln!("Discord skill installed. Command catalog submitted.");
-    conn.wait_closed()
+    tokio::select! {
+        result = conn.wait_closed() => result.context("AMuseD connection ended with an error"),
+        result = bridge.deliver(&client) => result,
+    }
+}
+
+const HEADER: &str = "Discord event. Use the amused-discord skill.";
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before Unix epoch")
+        .as_secs() as i64
+}
+
+#[derive(Debug)]
+struct JournalFailure;
+
+impl std::fmt::Display for JournalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("delivery journal failure")
+    }
+}
+
+// Cancellation after claim (broker disconnect, another route's error or SIGTERM)
+// has the same uncertainty as a crash. Persist it before releasing this session.
+struct Claim<'a> {
+    journal: &'a Journal,
+    id: i64,
+    settled: bool,
+}
+
+impl Claim<'_> {
+    fn accept(mut self, message_id: &str) -> Result<()> {
+        self.journal
+            .accept(self.id, message_id, unix_seconds())
+            .context(JournalFailure)?;
+        self.settled = true;
+        Ok(())
+    }
+
+    fn settle(mut self, outcome: Delivery) -> Result<()> {
+        self.journal
+            .settle(self.id, outcome, unix_seconds())
+            .context(JournalFailure)?;
+        self.settled = true;
+        Ok(())
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if !self.settled
+            && self
+                .journal
+                .settle(self.id, Delivery::Unknown, unix_seconds())
+                .is_err()
+        {
+            eprintln!("Could not mark interrupted envelope {} unknown", self.id);
+        }
+    }
+}
+
+struct Bridge {
+    config: Arc<Config>,
+    discord: Arc<Discord>,
+    journal: Arc<Journal>,
+}
+
+fn catalog_ready(status: &Value) -> bool {
+    let names = status["catalog"]["acknowledged"].as_array();
+    status["registered"] == true
+        && status["catalog"]["synchronized"] == true
+        && names.is_some_and(|names| {
+            ["discord.list_channels", "discord.read", "discord.react"]
+                .iter()
+                .all(|name| names.iter().any(|item| item.as_str() == Some(name)))
+        })
+}
+
+impl Bridge {
+    async fn deliver(&self, client: &Client) -> Result<()> {
+        let limit = Semaphore::new(8);
+        try_join_all(
+            self.config
+                .routes
+                .values()
+                .map(|route| self.deliver_route(client, route, &limit)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn deliver_route(&self, client: &Client, route: &Route, limit: &Semaphore) -> Result<()> {
+        let session = route.session_id.to_string();
+        let mut backoff = Duration::from_secs(1);
+        let mut reconciled_head = None;
+        loop {
+            let Some(item) = self
+                .journal
+                .peek(route, unix_seconds())
+                .context(JournalFailure)?
+            else {
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            // A lagging REST replica can keep returning an older edit. Give
+            // that head time to converge without delaying a replacement row.
+            if reconciled_head == Some(item.id) {
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+            let permit = limit.acquire().await?;
+            let view = if catalog_ready(&client.status_get().await?) {
+                let view = self.discord.delivery_view(route, &item.body).await;
+                if matches!(view, DeliveryView::Wait) || catalog_ready(&client.status_get().await?)
+                {
+                    view
+                } else {
+                    DeliveryView::Wait
+                }
+            } else {
+                DeliveryView::Wait
+            };
+            let mut body = match view {
+                DeliveryView::Wait => {
+                    if backoff == Duration::from_secs(1) {
+                        eprintln!(
+                            "Channel {} waiting for catalog or Discord permissions",
+                            route.channel_id
+                        );
+                    }
+                    drop(permit);
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    reconciled_head = None;
+                    continue;
+                }
+                DeliveryView::Withhold { state, edited_at } => {
+                    self.journal
+                        .withhold_source(
+                            route,
+                            item.id,
+                            state,
+                            edited_at.as_deref(),
+                            unix_seconds(),
+                        )
+                        .context(JournalFailure)?;
+                    reconciled_head = Some(item.id);
+                    continue;
+                }
+                DeliveryView::Ready {
+                    mut body,
+                    observation,
+                } => {
+                    if let Some(source) = observation
+                        && !item.matches_revision(&source.revision)
+                    {
+                        // Record exactly the revision Muse will see. The
+                        // journal preserves a create if it was never sent.
+                        body["event"] = "update".into();
+                        self.journal
+                            .replace_observed(
+                                route,
+                                item.id,
+                                &source.revision,
+                                &body,
+                                source.edited_at.as_deref(),
+                                unix_seconds(),
+                            )
+                            .context(JournalFailure)?;
+                        reconciled_head = Some(item.id);
+                        continue;
+                    }
+                    body
+                }
+            };
+            reconciled_head = None;
+            backoff = Duration::from_secs(1);
+            body["is_owner_message"] =
+                (body["author_id"].as_str() == Some(&self.config.owner_user_id)).into();
+            if let Some(parent) = body["reply_to"].as_str()
+                && let Some(state) = self
+                    .journal
+                    .parent_state(route, parent)
+                    .context(JournalFailure)?
+            {
+                body["reply_context"] = json!({"state":state});
+            }
+            let text = format!("{HEADER}\n{}", serde_json::to_string(&body)?);
+            if !self
+                .journal
+                .claim(route, item.id, unix_seconds())
+                .context(JournalFailure)?
+            {
+                continue;
+            }
+            let claim = Claim {
+                journal: &self.journal,
+                id: item.id,
+                settled: false,
+            };
+            match client.send_chat_text(&session, &text).await {
+                Ok(ack) => {
+                    claim.accept(&ack.message_id)?;
+                    eprintln!(
+                        "Delivered channel {} envelope {}",
+                        route.channel_id, item.id
+                    );
+                }
+                Err(ChatSendError::OutcomeUnknown(_)) => {
+                    claim.settle(Delivery::Unknown)?;
+                    eprintln!(
+                        "Unknown delivery for channel {} envelope {}",
+                        route.channel_id, item.id
+                    );
+                }
+                Err(
+                    ChatSendError::NotSent(_)
+                    | ChatSendError::Refused(_)
+                    | ChatSendError::SubscriptionEnded(_),
+                ) => {
+                    claim.settle(Delivery::Retry)?;
+                    drop(permit);
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    async fn broker(&self, socket: &Path) -> Result<()> {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let started = Instant::now();
+            let result = serve(socket, self).await;
+            if started.elapsed() >= Duration::from_secs(60) {
+                backoff = Duration::from_secs(1);
+            }
+            if let Err(err) = result {
+                if err.is::<JournalFailure>() {
+                    return Err(err);
+                }
+                eprintln!("AMuseD connection unavailable: {err}");
+            }
+            eprintln!("Reconnecting to AMuseD in {}s", backoff.as_secs());
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    async fn maintain(&self, control: &GatewayControl) -> Result<()> {
+        loop {
+            self.journal.maintain(unix_seconds())?;
+            self.journal.checkpoint_live_ms(control.latest_live_ms())?;
+            sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    async fn run<F, Fut>(&self, socket: &Path, gateway: F) -> Result<()>
+    where
+        F: FnOnce(mpsc::Sender<Dispatch>, GatewayControl) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let (tx, rx) = mpsc::channel(64);
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let previous = self.journal.last_live_ms()?;
+        if previous == 0 {
+            // Even a crash before the first live checkpoint leaves a lower
+            // bound for the next process to report when it starts at live traffic.
+            self.journal.checkpoint_live_ms(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?,
+            )?;
+        }
+        let control = GatewayControl::new(stop, previous);
+        let gateway = gateway(tx, control.clone());
+        tokio::pin!(gateway);
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let intake = intake::run(
+            self.config.clone(),
+            self.discord.clone(),
+            self.journal.clone(),
+            rx,
+        );
+        tokio::pin!(intake);
+        let result = tokio::select! {
+            result = self.broker(socket) => return result,
+            result = self.maintain(&control) => return result,
+            result = &mut gateway => Some(result),
+            result = &mut intake => return result,
+            _ = terminate.recv() => None,
+            _ = interrupt.recv() => None,
+        };
+        // The broker is closed. Stop the socket reader, then drain both the
+        // transport buffer and intake queue while this process owns the journal.
+        shutdown.send_replace(true);
+        let drain = async {
+            if result.is_some() {
+                intake.await
+            } else {
+                tokio::try_join!(gateway, intake).map(|_| ())
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(6), drain).await {
+            Ok(drained) => drained?,
+            Err(_) => eprintln!("Shutdown timed out draining Gateway intake; gap possible"),
+        }
+        self.journal.checkpoint_live_ms(control.latest_live_ms())?;
+        result.unwrap_or(Ok(()))
+    }
+}
+
+pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result<()> {
+    let bridge = Bridge {
+        discord: Arc::new(Discord::new(config.clone())?),
+        journal: Arc::new(Journal::open(state_dir)?),
+        config: config.clone(),
+    };
+    bridge
+        .run(socket, |tx, control| {
+            gateway::run(config.token(), tx, control)
+        })
         .await
-        .context("AMuseD connection ended with an error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Launched by tests/broker_acceptance.py with private WS, HTTP and Unix peers.
+    #[tokio::test]
+    #[ignore = "requires the local broker acceptance peers"]
+    async fn broker_fixture() {
+        let root = std::path::PathBuf::from(std::env::var_os("DISCORD_TEST_ROOT").unwrap());
+        let port = std::env::var("DISCORD_TEST_HTTP_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let endpoint = std::env::var("DISCORD_TEST_WS").unwrap();
+        let config = Arc::new(Config::load(&root.join("config.toml"), None).unwrap());
+        let bridge = Bridge {
+            config: config.clone(),
+            discord: Arc::new(Discord::loopback(config.clone(), port)),
+            journal: Arc::new(Journal::open(&root.join("state")).unwrap()),
+        };
+        bridge
+            .run(&root.join("control.sock"), |tx, control| {
+                gateway::run_loopback(config.token(), tx, &endpoint, control)
+            })
+            .await
+            .unwrap();
+    }
 }

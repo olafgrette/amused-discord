@@ -40,7 +40,7 @@ fn id(v: &Value) -> Option<&str> {
 
 // Discord emits ISO 8601 timestamps. Keep the original spelling, including
 // fractional seconds and UTC offset, and reject arbitrary strings in this slot.
-fn timestamp(v: &Value) -> Option<&str> {
+pub(crate) fn timestamp(v: &Value) -> Option<&str> {
     let s = v.as_str()?;
     if !(20..=40).contains(&s.len()) || s.as_bytes().get(10) != Some(&b'T') {
         return None;

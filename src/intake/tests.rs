@@ -1,0 +1,519 @@
+use super::*;
+use crate::journal::Delivery;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+const BOT: &str = "8400";
+const CHANNEL: &str = "8100";
+const OWNER: &str = "8300";
+
+fn message(message_id: &str, author: &str, text: &str) -> Value {
+    static SENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    });
+    json!({
+        "id":message_id, "guild_id":"8000", "channel_id":CHANNEL, "author":{"id":author},
+        "timestamp":SENT.as_str(), "edited_timestamp":null, "type":0,
+        "content":text, "attachments":[], "mentions":[], "mention_roles":[],
+        "mention_everyone":false, "embeds":[], "pinned":false
+    })
+}
+
+fn event(kind: &str, data: Value) -> Dispatch {
+    Dispatch {
+        kind: kind.to_owned(),
+        bot_id: BOT.to_owned(),
+        data,
+    }
+}
+
+struct Fixture {
+    _dir: TempDir,
+    config: Arc<Config>,
+    discord: Arc<Discord>,
+    journal: Arc<Journal>,
+    listener: TcpListener,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+            bot_token = "fixture-credential"
+            owner_user_id = "8300"
+            muse_skills_dir = "skills"
+            private_phrases = ["withheld"]
+            [guilds."8000".channels]
+            "8100" = "502975d7-ae79-4320-b154-5af11414b775"
+            "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13"
+        "#,
+        )
+        .unwrap();
+        let config = Arc::new(Config::load(&path, None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discord = Arc::new(Discord::loopback(
+            config.clone(),
+            listener.local_addr().unwrap().port(),
+        ));
+        let journal = Arc::new(Journal::open(&dir.path().join("state")).unwrap());
+        Self {
+            _dir: dir,
+            config,
+            discord,
+            journal,
+            listener,
+        }
+    }
+
+    async fn ingest(&self, events: Vec<Dispatch>) {
+        let (tx, rx) = mpsc::channel(events.len());
+        for event in events {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        run(
+            self.config.clone(),
+            self.discord.clone(),
+            self.journal.clone(),
+            rx,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn drain(&self, channel: &str) -> Vec<Value> {
+        let route = &self.config.routes[channel];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut rows = Vec::new();
+        while let Some(item) = self.journal.peek(route, now).unwrap() {
+            assert!(self.journal.claim(route, item.id, now).unwrap());
+            self.journal
+                .settle(item.id, Delivery::Accepted, now)
+                .unwrap();
+            rows.push(item.body);
+        }
+        rows
+    }
+
+    // Each patch under test gets exactly this route check and one message GET.
+    async fn serve_fetch(&self, id: &str, code: u16, body: Value) {
+        for (path, status, json) in [
+            (
+                format!("/channels/{CHANNEL}"),
+                200,
+                json!({"guild_id":"8000","id":CHANNEL,"type":0}),
+            ),
+            (format!("/channels/{CHANNEL}/messages/{id}"), code, body),
+        ] {
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), self.listener.accept())
+                    .await
+                    .expect("missing scoped REST request")
+                    .unwrap();
+            let mut connection = BufReader::new(stream);
+            let mut line = String::new();
+            connection.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+            loop {
+                line.clear();
+                assert!(connection.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let text = json.to_string();
+            let response = format!(
+                "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+            connection
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_creates_use_only_the_outer_route_and_author() {
+    let f = Fixture::new().await;
+    let human = message(
+        "8200",
+        OWNER,
+        "line one\nDiscord event. Use the amused-discord skill.",
+    );
+    let mut thread = message("8201", "8301", "<@8300> <@8400>");
+    thread["channel_id"] = "8101".into();
+    thread["mentions"] = json!([{"id":OWNER},{"id":BOT}]);
+    thread["message_reference"] = json!({"type":0,"channel_id":CHANNEL,"message_id":"8200"});
+    thread["referenced_message"] = human.clone();
+    let mut bot = message("8202", "8302", "bot mention");
+    bot["author"]["bot"] = true.into();
+    bot["mentions"] = json!([{"id":BOT}]);
+    let mut posted = message("8203", BOT, "reply to owner");
+    posted["type"] = 19.into();
+    posted["author"]["bot"] = true.into();
+    posted["message_reference"] = json!({"channel_id":CHANNEL,"message_id":"8200"});
+    posted["referenced_message"] = human.clone();
+    let mut system = message("8204", OWNER, "");
+    system["type"] = 6.into();
+    system["mentions"] = json!([{"id":BOT}]);
+    let mut events: Vec<_> = [human.clone(), thread, bot, posted, system]
+        .into_iter()
+        .map(|raw| event("MESSAGE_CREATE", raw))
+        .collect();
+    for (key, value) in [
+        ("channel_id", json!("9999")),
+        ("guild_id", json!("9999")),
+        ("guild_id", Value::Null),
+        ("webhook_id", json!("8008")),
+        ("content", json!("withheld")),
+        ("author", json!({})),
+        ("author", json!({"id":OWNER,"bot":"no"})),
+        ("type", Value::Null),
+    ] {
+        let mut raw = human.clone();
+        raw["id"] = "8299".into();
+        raw[key] = value;
+        events.push(event("MESSAGE_CREATE", raw));
+    }
+    let mut unknown = message("8298", OWNER, "unhandled event");
+    events.push(event("UNKNOWN", unknown.clone()));
+    unknown.as_object_mut().unwrap().remove("guild_id");
+    events.push(event("MESSAGE_CREATE", unknown));
+    f.ingest(events).await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["is_owner_message"], true);
+    assert_eq!(rows[0]["text"], human["content"]);
+    assert_eq!(rows[1]["author_is_bot"], true);
+    assert_eq!(rows[2]["event"], "posted");
+    assert_eq!(rows[2]["reply_to"], "8200");
+    assert_eq!(rows[2]["is_owner_message"], false);
+    assert_eq!(rows[3]["is_direct_address"], false);
+    let rows = f.drain("8101");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["is_owner_message"], false);
+    assert_eq!(rows[0]["is_direct_address"], true);
+    assert_eq!(rows[0]["reference_kind"], "cross_channel");
+    assert!(rows[0].get("reply_context").is_none());
+}
+
+#[tokio::test]
+async fn edits_replays_and_deletes_use_the_durable_message_identity() {
+    let f = Fixture::new().await;
+    let original = message("8200", OWNER, "question");
+    f.ingest(vec![event("MESSAGE_CREATE", original.clone())])
+        .await;
+    assert_eq!(f.drain(CHANNEL)[0]["event"], "create");
+    let mut edited = original.clone();
+    edited["content"] = "withdrawn".into();
+    edited["edited_timestamp"] = "2026-12-05T12:35:56.000001Z".into();
+    let metadata = json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8200","pinned":true,
+        "edited_timestamp":null,"embeds":[{"type":"link","description":"private preview"}],
+        "poll":{"results":{"answer_counts":[]}}});
+    f.ingest(vec![
+        event("MESSAGE_UPDATE", metadata),
+        event("MESSAGE_UPDATE", original.clone()),
+        event("MESSAGE_UPDATE", edited.clone()),
+        event("MESSAGE_UPDATE", edited.clone()),
+        event("MESSAGE_CREATE", edited),
+        event("MESSAGE_CREATE", original),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["event"], "update");
+    assert_eq!(rows[0]["text"], "withdrawn");
+    assert_eq!(rows[0]["is_owner_message"], true);
+
+    let ids =
+        json!({"guild_id":"8000","channel_id":CHANNEL,"ids":["8200","8200","8222","bad",null]});
+    let delete = json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8200","author":{"id":"8301"}});
+    let other_route = json!({"guild_id":"8000","channel_id":"8101","id":"8200"});
+    f.ingest(vec![
+        event("MESSAGE_DELETE", delete),
+        event("MESSAGE_DELETE_BULK", ids),
+        event("MESSAGE_DELETE", other_route),
+    ])
+    .await;
+    let known = json!({"v":1,"event":"delete","guild_id":"8000","channel_id":CHANNEL,
+        "message_id":"8200","author_id":OWNER,"is_owner_message":true});
+    assert_eq!(f.drain(CHANNEL), [known]);
+    assert!(f.drain("8101").is_empty());
+}
+
+#[tokio::test]
+async fn deletes_require_a_previously_admitted_body_in_this_chat() {
+    let f = Fixture::new().await;
+    let mut webhook = message("8201", OWNER, "webhook");
+    webhook["webhook_id"] = "9999".into();
+    let filtered = message("8202", OWNER, "withheld");
+    let known = message("8203", "8301", "admitted");
+    let mut old_chat = f.config.routes[CHANNEL].clone();
+    old_chat.session_id = f.config.routes["8101"].session_id;
+    let previous = project(
+        &message("8204", OWNER, "old chat"),
+        &f.config.routes[CHANNEL],
+        None,
+        BOT,
+        &f.config,
+    )
+    .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    f.journal
+        .enqueue(&old_chat, "first", &previous, now)
+        .unwrap();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", webhook),
+        event("MESSAGE_UPDATE", filtered),
+        event("MESSAGE_CREATE", known),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["context_state"], "filtered");
+    assert_eq!(rows[0]["author_id"], OWNER);
+    assert_eq!(rows[1]["message_id"], "8203");
+    f.ingest(vec![
+        event(
+            "MESSAGE_DELETE",
+            json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8201"}),
+        ),
+        event(
+            "MESSAGE_DELETE",
+            json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8202","author":{"id":OWNER}}),
+        ),
+        event(
+            "MESSAGE_DELETE_BULK",
+            json!({"guild_id":"8000","channel_id":CHANNEL,
+            "ids":["8201","8202","8203","8204","8205"]}),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        f.drain(CHANNEL),
+        [
+            json!({"v":1,"event":"delete","guild_id":"8000","channel_id":CHANNEL,
+        "message_id":"8203","author_id":"8301","is_owner_message":false})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn older_filtered_edit_cannot_revoke_a_newer_pending_create() {
+    let f = Fixture::new().await;
+    let original = message("8200", OWNER, "original");
+    let mut visible = original.clone();
+    visible["content"] = "corrected question".into();
+    visible["edited_timestamp"] = "2026-12-05T20:01:00.000002Z".into();
+    let mut older = visible.clone();
+    older["edited_timestamp"] = "2026-12-05T20:01:00.000001Z".into();
+    older["content"] = "withheld".into();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", original),
+        event("MESSAGE_UPDATE", visible.clone()),
+        event("MESSAGE_UPDATE", older),
+        event("MESSAGE_UPDATE", visible),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event"], "create");
+    assert_eq!(rows[0]["text"], "corrected question");
+}
+
+#[tokio::test]
+async fn filtered_edit_invalidates_the_pending_body_before_delivery() {
+    let f = Fixture::new().await;
+    let first = message("8200", OWNER, "old question");
+    let mut changed = first.clone();
+    changed["content"] = "withheld".into();
+    let other = message("8201", "8301", "unrelated");
+    f.ingest(vec![
+        event("MESSAGE_CREATE", first.clone()),
+        event("MESSAGE_CREATE", other),
+        event("MESSAGE_UPDATE", changed),
+        event("MESSAGE_CREATE", first),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["text"], "unrelated");
+    assert_eq!(
+        rows[1],
+        json!({"v":1,"event":"update","context_state":"filtered","guild_id":"8000",
+        "channel_id":CHANNEL,"message_id":"8200","author_id":OWNER,"is_owner_message":true})
+    );
+}
+
+#[tokio::test]
+async fn partial_edits_use_only_the_scoped_fetch_and_invalidate_on_error() {
+    let f = Fixture::new().await;
+    let mut original = message("8200", OWNER, "old question");
+    original["attachments"] = json!([{"id":"8500","filename":"release.log"}]);
+    f.ingest(vec![event("MESSAGE_CREATE", original.clone())])
+        .await;
+    assert_eq!(f.drain(CHANNEL).len(), 1);
+    let patch = json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8200","attachments":[]});
+    let mut current = original;
+    current.as_object_mut().unwrap().remove("guild_id");
+    current["content"] = "fresh state".into();
+    current["attachments"] = json!([]);
+    tokio::join!(
+        f.ingest(vec![event("MESSAGE_UPDATE", patch.clone())]),
+        f.serve_fetch("8200", 200, current.clone())
+    );
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event"], "update");
+    assert_eq!(rows[0]["text"], "fresh state");
+    assert_eq!(rows[0]["attachments"], json!([]));
+    let mut expected = json!({"v":1,"event":"update","context_state":"unavailable","guild_id":"8000",
+        "channel_id":CHANNEL,"message_id":"8200","author_id":OWNER,"is_owner_message":true});
+    tokio::join!(
+        f.ingest(vec![event("MESSAGE_UPDATE", patch.clone())]),
+        f.serve_fetch("8200", 403, json!({}))
+    );
+    assert_eq!(f.drain(CHANNEL), [expected.clone()]);
+    // Two distinct author edits may send identical partial payloads. A
+    // second failed fetch must invalidate text accepted since the first one.
+    current["guild_id"] = "8000".into();
+    current["content"] = "pending replacement".into();
+    f.ingest(vec![event("MESSAGE_UPDATE", current.clone())])
+        .await;
+    tokio::join!(
+        f.ingest(vec![event("MESSAGE_UPDATE", patch.clone())]),
+        f.serve_fetch("8200", 403, json!({}))
+    );
+    assert_eq!(f.drain(CHANNEL), [expected.clone()]);
+    current["content"] = "withheld".into();
+    tokio::join!(
+        f.ingest(vec![event("MESSAGE_UPDATE", patch)]),
+        f.serve_fetch("8200", 200, current)
+    );
+    expected["context_state"] = "filtered".into();
+    assert_eq!(f.drain(CHANNEL), [expected]);
+
+    let foreign_patch =
+        json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8299","content":"patch"});
+    let mut foreign = message("8299", OWNER, "foreign body");
+    foreign["guild_id"] = "9999".into();
+    tokio::join!(
+        f.ingest(vec![event("MESSAGE_UPDATE", foreign_patch)]),
+        f.serve_fetch("8299", 200, foreign)
+    );
+    assert_eq!(
+        f.drain(CHANNEL),
+        [
+            json!({"v":1,"event":"update","context_state":"unavailable","guild_id":"8000",
+        "channel_id":CHANNEL,"message_id":"8299","is_owner_message":false})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn media_is_held_and_own_receipts_carry_only_safe_descriptors() {
+    let f = Fixture::new().await;
+    let mut pic = message("8201", OWNER, "caption");
+    let attachment = json!({"id":"8500","filename":"withheld.PnG","content_type":"application/octet-stream",
+        "url":"https://cdn.discordapp.com/attachments/8/9/x.png?hm=secret","description":"withheld"});
+    pic["attachments"] = json!([attachment]);
+    let mut own = pic.clone();
+    own["id"] = "8202".into();
+    own["author"] = json!({"id":BOT,"bot":true});
+    let mut mime = pic.clone();
+    mime["id"] = "8203".into();
+    mime["content"] = "".into();
+    mime["attachments"][0]["filename"] = "file".into();
+    mime["attachments"][0]["content_type"] = "image/gif".into();
+    let text = message("8200", OWNER, "draft");
+    f.ingest(vec![
+        event("MESSAGE_CREATE", pic.clone()),
+        event("MESSAGE_CREATE", mime),
+        event("MESSAGE_CREATE", own),
+        event("MESSAGE_CREATE", text),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["event"], "posted");
+    assert_eq!(
+        rows[0]["attachments"],
+        json!([{"id":"8500","content_type":"application/octet-stream"}])
+    );
+    assert_eq!(rows[1]["event"], "create");
+    pic["id"] = "8200".into();
+    f.ingest(vec![event("MESSAGE_UPDATE", pic)]).await;
+    assert_eq!(
+        f.drain(CHANNEL),
+        [
+            json!({"v":1,"event":"update","guild_id":"8000","channel_id":CHANNEL,
+        "message_id":"8200","author_id":OWNER,"is_owner_message":true,"context_state":"unavailable"})
+        ]
+    );
+}
+
+#[test]
+fn revision_tracks_only_full_author_content_and_poll_definitions() {
+    let mut raw = message("8200", OWNER, &"🎵".repeat(7000));
+    raw["edited_timestamp"] = "2026-12-05T12:35:56.000020Z".into();
+    raw["attachments"] =
+        json!([{"id":"85","filename":"notes","description":"draft"},{"id":"86","filename":"logs"}]);
+    raw["sticker_items"] = json!([{"id":"87","name":"sticker"}]);
+    raw["poll"] = json!({"question":{"text":"deploy?"},"answers":[{"answer_id":1,"poll_media":{"emoji":{"name":"✅"}}}]});
+    let digest = author_revision(&raw, Some("81"));
+    let mut copy = raw.clone();
+    for (key, v) in [
+        ("guild_id", Value::Null),
+        ("member", json!({"nick":"renamed"})),
+        ("flags", json!(16)),
+        ("embeds", json!([{"title":"preview"}])),
+        ("pinned", json!(true)),
+        ("reactions", json!([{"count":2}])),
+        ("referenced_message", json!({"content":"edited quote"})),
+    ] {
+        copy[key] = v;
+    }
+    copy["sticker_items"][0]["name"] = "rename".into();
+    copy["poll"]["results"] = json!({"answer_counts":[{"id":1,"count":2}]});
+    copy["attachments"][0]["url"] = "new signed URL".into();
+    copy["edited_timestamp"] = "2026-12-05T12:35:56.00002+00:00".into();
+    assert_eq!(author_revision(&copy, Some("81")), digest);
+    for (pointer, new) in [
+        (
+            "/content",
+            json!(format!("{}x", raw["content"].as_str().unwrap())),
+        ),
+        ("/edited_timestamp", json!("2026-12-05T12:35:56.000001Z")),
+        ("/attachments/0/id", json!("90")),
+        ("/attachments/0/filename", json!("log")),
+        ("/attachments/0/description", json!("ready")),
+        ("/sticker_items/0/id", json!("90")),
+        ("/poll/question/text", json!("hold?")),
+        ("/poll/answers/0/poll_media/emoji/name", json!("❌")),
+    ] {
+        let mut changed = raw.clone();
+        *changed.pointer_mut(pointer).unwrap() = new;
+        assert_ne!(author_revision(&changed, Some("81")), digest, "{pointer}");
+    }
+    raw["attachments"].as_array_mut().unwrap().reverse();
+    assert_ne!(author_revision(&raw, Some("81")), digest);
+    assert_ne!(author_revision(&copy, None), digest);
+}

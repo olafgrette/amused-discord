@@ -19,6 +19,23 @@ pub struct Discord {
     base: String,
 }
 
+pub(crate) enum DeliveryView {
+    Ready {
+        body: Value,
+        observation: Option<SourceRevision>,
+    },
+    Withhold {
+        state: &'static str,
+        edited_at: Option<String>,
+    },
+    Wait,
+}
+
+pub(crate) struct SourceRevision {
+    pub revision: String,
+    pub edited_at: Option<String>,
+}
+
 #[derive(Debug)]
 enum Failure {
     Invalid,
@@ -180,6 +197,141 @@ impl Discord {
             return Err(Failure::Invalid);
         }
         self.config.routes.get(id).ok_or(Failure::Forbidden)
+    }
+
+    /// A pending envelope may outlive its source, its quoted parent, a
+    /// permission grant, or the privacy policy that first admitted its text.
+    pub(crate) async fn delivery_view(&self, route: &Route, queued: &Value) -> DeliveryView {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let check = async {
+            if self.route(&route.channel_id)? != route {
+                return Err(Failure::Forbidden);
+            }
+            let bot = self.bot_with_content_access(deadline).await?;
+            let channel = self.channel(route, deadline).await?;
+            self.history_permission(&channel, &bot, deadline).await?;
+            if queued.get("text").is_none() {
+                return Ok(DeliveryView::Ready {
+                    body: queued.clone(),
+                    observation: None,
+                });
+            }
+            let id = queued["message_id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .ok_or(Failure::Invalid)?;
+            let path = format!("/channels/{}/messages/{id}", route.channel_id);
+            let raw = match self.get(&path, deadline).await {
+                Err(Failure::Missing) => {
+                    return Ok(DeliveryView::Withhold {
+                        state: "deleted",
+                        edited_at: None,
+                    });
+                }
+                result => result?,
+            };
+            if raw["id"] != id
+                || raw["author"]["id"] != queued["author_id"]
+                || raw["channel_id"] != route.channel_id
+                || raw
+                    .get("guild_id")
+                    .is_some_and(|guild| guild != &route.guild_id)
+            {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at: None,
+                });
+            }
+            let edited_at = crate::message::timestamp(&raw["edited_timestamp"]).map(str::to_owned);
+            let needs_pixels = queued["event"] != "posted" && crate::intake::has_image(&raw);
+            let fresh = if needs_pixels {
+                None
+            } else {
+                project(&raw, route, channel["name"].as_str(), &bot, &self.config)
+            };
+            let Some(mut body) = fresh else {
+                let filtered = !raw["webhook_id"].is_null()
+                    || raw["content"]
+                        .as_str()
+                        .is_some_and(|s| self.config.inbound_text(s).is_none());
+                let state = if filtered { "filtered" } else { "unavailable" };
+                if queued["event"] == "update" {
+                    let revision =
+                        format!("{state}:{}", crate::intake::author_revision(&raw, None));
+                    let body = json!({
+                        "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
+                        "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
+                        "context_state": state,
+                    });
+                    return Ok(DeliveryView::Ready {
+                        body,
+                        observation: Some(SourceRevision {
+                            revision,
+                            edited_at,
+                        }),
+                    });
+                }
+                return Ok(DeliveryView::Withhold { state, edited_at });
+            };
+            // A REST row can omit the referenced message. Its author is
+            // immutable, so a verified same-parent bot reply still addresses us.
+            if body["event"] == "create"
+                && body["type"] == 19
+                && body["reply_to"].is_string()
+                && body["reply_to"] == queued["reply_to"]
+                && queued["reply_context"]["author_id"].as_str() == Some(bot.as_str())
+            {
+                body["is_direct_address"] = true.into();
+            }
+            if queued["event"] == "update" {
+                body["event"] = "update".into();
+            } else if queued["event"] != body["event"] {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at,
+                });
+            }
+            let revision = crate::intake::author_revision(&raw, body["reply_to"].as_str());
+            Ok(DeliveryView::Ready {
+                body,
+                observation: Some(SourceRevision {
+                    revision,
+                    edited_at,
+                }),
+            })
+        };
+        match timeout_at(deadline, check).await {
+            Ok(Ok(view)) => view,
+            _ => DeliveryView::Wait,
+        }
+    }
+
+    /// Fetch one current revision when a Gateway edit supplies only a patch.
+    pub async fn fetch_live(&self, route: &Route, id: &str) -> anyhow::Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fetch = async {
+            if !valid_id(id) || self.route(&route.channel_id)? != route {
+                return Err(Failure::Forbidden);
+            }
+            self.channel(route, deadline).await?;
+            let path = format!("/channels/{}/messages/{id}", route.channel_id);
+            let value = self.get(&path, deadline).await?;
+            if value["id"] != id || value["channel_id"] != route.channel_id {
+                return Err(Failure::Forbidden);
+            }
+            Ok(value)
+        };
+        timeout_at(deadline, fetch)
+            .await
+            .unwrap_or(Err(Failure::Unavailable))
+            .map_err(|_| anyhow!("Discord message unavailable"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback(config: Arc<Config>, port: u16) -> Self {
+        let mut discord = Self::new(config).unwrap();
+        discord.base = format!("http://127.0.0.1:{port}");
+        discord
     }
 
     async fn get(&self, path: &str, deadline: Instant) -> Result<Value> {
