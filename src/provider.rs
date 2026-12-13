@@ -73,7 +73,7 @@ fn catalog() -> ProviderDescription {
         ),
     ]);
     let mut send = CommandSpec::new(
-        "Post one text reply. Look up an uncertain result with discord.read and reply_to.",
+        "Post one reply with text, one PNG or JPEG, or both. Look up an uncertain result with discord.read and reply_to.",
     );
     send.required = BTreeMap::from([
         ("channel_id".into(), channel.clone()),
@@ -82,7 +82,16 @@ fn catalog() -> ProviderDescription {
             "send_id".into(),
             ParamSpec::new("string", "Stable UUID for this logical reply."),
         ),
+    ]);
+    send.optional = BTreeMap::from([
         ("text".into(), text.clone()),
+        (
+            "source".into(),
+            ParamSpec::new(
+                "object",
+                "Image source with vm_path under workspace/amused-discord/outbox/<channel_id>/<reply_to>/.",
+            ),
+        ),
     ]);
     let mut edit =
         CommandSpec::new("Edit the text of a recorded bot post and preserve its attachments.");
@@ -144,7 +153,11 @@ impl Provider for ProviderSession {
         })
     }
 
-    fn invoke(&self, request: InvokeRequest, _: Client) -> BoxFuture<'_, Result<Value, RpcError>> {
+    fn invoke(
+        &self,
+        request: InvokeRequest,
+        client: Client,
+    ) -> BoxFuture<'_, Result<Value, RpcError>> {
         Box::pin(async move {
             if !self.skill_installed.load(Ordering::Acquire) {
                 return Ok(json!({"state":"refused","reason":"unavailable"}));
@@ -162,8 +175,9 @@ impl Provider for ProviderSession {
             let work_budget = timeout - (timeout / 10).min(Duration::from_millis(100));
             Ok(self
                 .discord
-                .invoke_with_journal(
+                .invoke_scoped(
                     Some(&self.journal),
+                    Some(&client),
                     &request.command,
                     &request.args,
                     work_budget,
@@ -191,7 +205,7 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
     if !client.hello().namespaces.contains("discord") {
         bail!("AMuseD denied the discord namespace");
     }
-    for op in ["vm.upload", "chat.send_text"] {
+    for op in ["vm.upload", "chat.send_text", "chat.image", "vm.download"] {
         if !client.granted_operations().contains(op) {
             bail!("AMuseD denied {op}");
         }
@@ -229,6 +243,71 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
 }
 
 const HEADER: &str = "Discord event. Use the amused-discord skill.";
+
+fn image_delivery_failure(error: TransferError) -> Delivery {
+    let refused = match error {
+        TransferError::OutcomeUnknown(_) | TransferError::ImageMessage { .. } => {
+            return Delivery::Unknown;
+        }
+        TransferError::Rejected(rpc) => matches!(
+            rpc.data.as_ref().and_then(|data| data["kind"].as_str()),
+            Some("invalid" | "invalid_target" | "denied")
+        ),
+        // The pinned broker includes the HTTP status in a confirmed refusal.
+        // Unclassified failures retain a bounded opportunity to deliver pixels.
+        TransferError::Failed(reason) => reason
+            .strip_prefix("Muse refused the request: HTTP ")
+            .and_then(|code| code.parse::<u16>().ok())
+            .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 425 | 429)),
+        TransferError::NotDispatched(_)
+        | TransferError::Interrupted(_)
+        | TransferError::Cancelled(_)
+        | TransferError::Local(_) => false,
+    };
+    if refused {
+        Delivery::RetryAsText
+    } else {
+        Delivery::RetryImage
+    }
+}
+
+async fn send_envelope(
+    client: &Client,
+    session: &str,
+    text: &str,
+    image: Option<crate::media::PreparedImage>,
+) -> Result<String, Delivery> {
+    let Some(image) = image else {
+        return client
+            .send_chat_text(session, text)
+            .await
+            .map(|ack| ack.message_id)
+            .map_err(|error| match error {
+                ChatSendError::OutcomeUnknown(_) => Delivery::Unknown,
+                ChatSendError::Refused(_)
+                | ChatSendError::NotSent(_)
+                | ChatSendError::SubscriptionEnded(_) => Delivery::Retry,
+            });
+    };
+    let size = image.bytes.len();
+    if size == 0 || size > crate::media::MAX_INLINE_BYTES {
+        return Err(Delivery::RetryAsText);
+    }
+    let params = TransferOpenParams::chat_image(session, text, image.mime, Some(size as u64));
+    let receipt = client
+        .upload_from(params, &mut image.bytes.as_slice(), Duration::from_secs(30))
+        .await
+        .map_err(image_delivery_failure)?;
+    let ack = receipt.result;
+    if receipt.bytes != size as u64 || ack["session_id"] != session || ack["is_thread"] != true {
+        return Err(Delivery::Unknown);
+    }
+    ack["message_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or(Delivery::Unknown)
+}
 
 const COMMAND_NAMES: [&str; 6] = [
     "discord.list_channels",
@@ -338,7 +417,7 @@ impl Bridge {
             }
             let permit = limit.acquire().await?;
             let view = if catalog_ready(&client.status_get().await?) {
-                let view = self.discord.delivery_view(route, &item.body).await;
+                let view = self.discord.delivery_view(route, &item).await;
                 if matches!(view, DeliveryView::Wait) || catalog_ready(&client.status_get().await?)
                 {
                     view
@@ -348,7 +427,7 @@ impl Bridge {
             } else {
                 DeliveryView::Wait
             };
-            let mut body = match view {
+            let (mut body, image) = match view {
                 DeliveryView::Wait => {
                     if backoff == Duration::from_secs(1) {
                         eprintln!(
@@ -378,6 +457,7 @@ impl Bridge {
                 DeliveryView::Ready {
                     mut body,
                     observation,
+                    image,
                 } => {
                     if let Some(source) = observation
                         && !item.matches_revision(&source.revision)
@@ -398,7 +478,7 @@ impl Bridge {
                         reconciled_head = Some(item.id);
                         continue;
                     }
-                    body
+                    (body, image)
                 }
             };
             reconciled_head = None;
@@ -427,29 +507,27 @@ impl Bridge {
                 id: item.id,
                 settled: false,
             };
-            match client.send_chat_text(&session, &text).await {
-                Ok(ack) => {
-                    claim.accept(&ack.message_id)?;
+            match send_envelope(client, &session, &text, image).await {
+                Ok(message_id) => {
+                    claim.accept(&message_id)?;
                     eprintln!(
                         "Delivered channel {} envelope {}",
                         route.channel_id, item.id
                     );
                 }
-                Err(ChatSendError::OutcomeUnknown(_)) => {
+                Err(Delivery::Unknown) => {
                     claim.settle(Delivery::Unknown)?;
                     eprintln!(
                         "Unknown delivery for channel {} envelope {}",
                         route.channel_id, item.id
                     );
                 }
-                Err(
-                    ChatSendError::NotSent(_)
-                    | ChatSendError::Refused(_)
-                    | ChatSendError::SubscriptionEnded(_),
-                ) => {
-                    claim.settle(Delivery::Retry)?;
+                Err(outcome) => {
+                    claim.settle(outcome)?;
                     drop(permit);
-                    sleep(Duration::from_secs(1)).await;
+                    if outcome == Delivery::Retry {
+                        sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
         }
@@ -543,6 +621,7 @@ impl Bridge {
 }
 
 pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result<()> {
+    crate::media::check_runtime().await?;
     let bridge = Bridge {
         discord: Arc::new(Discord::new(config.clone())?),
         journal: Arc::new(Journal::open(state_dir)?),

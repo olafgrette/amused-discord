@@ -32,6 +32,7 @@ pub struct Journal {
 pub struct Item {
     pub id: i64,
     pub body: Value,
+    pub(crate) image_refused: bool,
     revision_hash: [u8; 32],
     body_bearing: bool,
 }
@@ -47,6 +48,10 @@ pub enum Delivery {
     Accepted,
     /// The transport confirmed that it did not send the envelope.
     Retry,
+    /// The image was definitely unsent. Retry temporary failures within the queue budget.
+    RetryImage,
+    /// Muse confirmed that the image was not sent. Deliver its caption and descriptors.
+    RetryAsText,
     Unknown,
     Discard,
 }
@@ -155,6 +160,9 @@ impl Journal {
                 edited_at TEXT,
                 parent_state TEXT CHECK (parent_state IN ('filtered', 'unavailable')),
                 muse_message_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS refused_images (
+                id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE
              );
              CREATE TABLE IF NOT EXISTS unseen_deletes (
                 guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -539,16 +547,18 @@ impl Journal {
             let Some(id) = ready_head(tx, route, now)? else {
                 return Ok(None);
             };
-            let (body, revision_hash, body_bearing): (String, [u8; 32], bool) = tx.query_row(
-                "SELECT body, revision_hash, body_bearing FROM envelopes WHERE id = ?1",
+            let (body, revision_hash, body_bearing, image_refused): (String, [u8; 32], bool, bool) = tx.query_row(
+                "SELECT body, revision_hash, body_bearing, EXISTS (SELECT 1 FROM refused_images WHERE id=?1)
+                 FROM envelopes WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             Ok(Some(Item {
                 id,
                 body: serde_json::from_str(&body)?,
                 revision_hash,
                 body_bearing,
+                image_refused,
             }))
         })
     }
@@ -571,11 +581,13 @@ impl Journal {
             }
             let claimed = tx.execute(
                 "UPDATE envelopes SET state='in_flight' WHERE id=?1
-                 AND (?2 IS NULL OR (revision_hash=?2 AND body_bearing=?3))",
+                 AND (?2 IS NULL OR (revision_hash=?2 AND body_bearing=?3
+                     AND ?4=EXISTS (SELECT 1 FROM refused_images WHERE id=?1)))",
                 params![
                     id,
                     item.map(|i| &i.revision_hash[..]),
-                    item.map(|i| i.body_bearing)
+                    item.map(|i| i.body_bearing),
+                    item.map(|i| i.image_refused)
                 ],
             )?;
             Ok(claimed == 1)
@@ -593,9 +605,9 @@ impl Journal {
 
     fn finish(&self, id: i64, outcome: Delivery, receipt: Option<&str>, now: i64) -> Result<()> {
         let state = self.transaction(now, |tx| {
-            let (current, expires, superseded): (String, i64, bool) = tx.query_row(
-                "SELECT state, expires_at, superseded_by IS NOT NULL FROM envelopes WHERE id = ?1", [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            let (current, expires, superseded, delay): (String, i64, bool, i64) = tx.query_row(
+                "SELECT state, expires_at, superseded_by IS NOT NULL, retry_delay FROM envelopes WHERE id = ?1", [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             ).optional()?.context("unknown journal envelope")?;
             if let Some(receipt) = receipt {
                 let changed = tx.execute(
@@ -610,9 +622,9 @@ impl Journal {
                 Delivery::Accepted => "accepted",
                 Delivery::Unknown => "unknown",
                 Delivery::Discard => "discarded",
-                Delivery::Retry if superseded => "superseded",
-                Delivery::Retry if now >= expires => "expired",
-                Delivery::Retry => "pending",
+                Delivery::Retry | Delivery::RetryImage | Delivery::RetryAsText if superseded => "superseded",
+                Delivery::Retry | Delivery::RetryImage | Delivery::RetryAsText if now >= expires => "expired",
+                Delivery::Retry | Delivery::RetryImage | Delivery::RetryAsText => "pending",
             };
             // A pre-send discard can race queue expiry or overflow during preflight.
             if outcome == Delivery::Discard && matches!(current.as_str(), "expired" | "overflow" | "superseded") {
@@ -625,7 +637,14 @@ impl Journal {
                 current == "in_flight" || (outcome == Delivery::Discard && current == "pending"),
                 "invalid journal delivery transition"
             );
-            if state == "pending" {
+            // The persisted backoff gives an unsent image two retries, after
+            // one and two seconds. Leave time for a current text-only delivery.
+            let retry_as_text = outcome == Delivery::RetryAsText
+                || (outcome == Delivery::RetryImage && (delay > 2 || now.saturating_add(delay) >= expires));
+            if state == "pending" && retry_as_text {
+                tx.execute("INSERT OR IGNORE INTO refused_images (id) VALUES (?1)", [id])?;
+                tx.execute("UPDATE envelopes SET state='pending',retry_at=?2 WHERE id=?1", params![id, now])?;
+            } else if state == "pending" {
                 tx.execute(
                     "UPDATE envelopes SET state = 'pending', retry_at = ?2 + retry_delay,
                          retry_delay = min(60, 2 * retry_delay) WHERE id = ?1",

@@ -1,20 +1,28 @@
-//! Text-only Create Message. Only the owner of a durable reservation may POST.
+//! Create Message. Only the owner of a durable reservation may read the VM or POST.
 
 use super::{
     Discord, Failure, REST_BYTES, Result, Route, StatusCode, now_seconds, project, rate_limit_wait,
     read_json, valid_id,
 };
-use crate::intake::{author_revision, has_image};
+use crate::config::valid_vm_path;
+use crate::intake::author_revision;
 use crate::journal::Journal;
+use crate::media::{ImageError, PreparedImage};
+use crate::vm_source::{InvalidImageSource, VmSource};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 const MAX_SUBSEQUENT: usize = 50;
+// Each permit covers the source download, validation, and clean upload bytes
+// until the last POST completes, including a Discord rate-limit wait.
+static IMAGE_STAGING: Semaphore = Semaphore::const_new(2);
 
 type SendResult<T> = std::result::Result<T, Value>;
 
@@ -24,7 +32,62 @@ struct SendArgs<'a> {
     channel_id: &'a str,
     reply_to: &'a str,
     send_id: &'a str,
+    #[serde(default)]
     text: &'a str,
+    #[serde(borrow)]
+    source: Option<Source<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source<'a> {
+    vm_path: &'a str,
+}
+
+impl Source<'_> {
+    fn in_scope(&self, channel: &str, parent: &str) -> bool {
+        let prefix = format!("workspace/amused-discord/outbox/{channel}/{parent}/");
+        valid_vm_path(self.vm_path)
+            && self
+                .vm_path
+                .strip_prefix(&prefix)
+                .is_some_and(|name| !name.contains('/'))
+    }
+}
+
+struct StagedImage {
+    image: PreparedImage,
+    filename: &'static str,
+    sha256: [u8; 32],
+    revision: String,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl StagedImage {
+    fn multipart(&self, payload: &Value) -> SendResult<Form> {
+        let file = Part::bytes(self.image.bytes.clone())
+            .file_name(self.filename)
+            .mime_str(self.image.mime)
+            .map_err(|_| Failure::Unavailable.response())?;
+        let json = Part::text(payload.to_string())
+            .mime_str("application/json")
+            .map_err(|_| Failure::Unavailable.response())?;
+        Ok(Form::new()
+            .part("payload_json", json)
+            .part("files[0]", file))
+    }
+
+    fn confirmed_by(&self, raw: &Value) -> bool {
+        let Some([file]) = raw["attachments"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        file["id"].as_str().is_some_and(valid_id)
+            && file["filename"] == self.filename
+            && file["size"].as_u64() == Some(self.image.bytes.len() as u64)
+            && (file["content_type"].is_null() || file["content_type"] == self.image.mime)
+            && (file["width"].is_null() || file["width"] == self.image.width)
+            && (file["height"].is_null() || file["height"] == self.image.height)
+    }
 }
 
 fn refused(reason: &str) -> Value {
@@ -103,6 +166,15 @@ struct ChannelAccess {
     can_send: bool,
 }
 
+impl ChannelAccess {
+    fn require_write(&self) -> SendResult<()> {
+        if !self.can_send {
+            return Err(Failure::Forbidden.response());
+        }
+        Ok(())
+    }
+}
+
 impl Discord {
     pub(super) async fn outbound_access(&self, route: &Route, deadline: Instant) -> Result<String> {
         Ok(self.channel_access(route, deadline).await?.bot)
@@ -117,14 +189,16 @@ impl Discord {
             let channel = self.channel(route, deadline).await?;
             let permissions = self.history_permission(&channel, &bot, deadline).await?;
             const SEND_MESSAGES: u128 = 1 << 11;
+            const ATTACH_FILES: u128 = 1 << 15;
             const SEND_MESSAGES_IN_THREADS: u128 = 1 << 38;
-            let write = match channel["type"].as_u64() {
+            let send = match channel["type"].as_u64() {
                 Some(10..=12) => SEND_MESSAGES_IN_THREADS,
                 _ => SEND_MESSAGES,
             };
+            let required = send | ATTACH_FILES;
             Ok(ChannelAccess {
                 bot,
-                can_send: permissions & write != 0,
+                can_send: permissions & required == required,
             })
         })
         .await
@@ -136,7 +210,11 @@ impl Discord {
         journal: &Journal,
         args: &Value,
         deadline: Instant,
+        vm: Option<&dyn VmSource>,
     ) -> Value {
+        if args.get("source").is_some_and(Value::is_null) {
+            return Failure::Invalid.response();
+        }
         let Ok(args) = SendArgs::deserialize(args) else {
             return Failure::Invalid.response();
         };
@@ -148,8 +226,12 @@ impl Discord {
             return Failure::Invalid.response();
         };
         if !valid_id(args.reply_to)
-            || args.text.trim().is_empty()
+            || (args.source.is_none() && args.text.trim().is_empty())
             || args.text.chars().count() > 2000
+            || args
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.in_scope(args.channel_id, args.reply_to))
         {
             return Failure::Invalid.response();
         }
@@ -172,6 +254,11 @@ impl Discord {
             ),
         )
         .expect("serializing text arguments into a digest");
+        // Preserve reservations written by text-only versions of the provider.
+        if let Some(source) = &args.source {
+            serde_json::to_writer(&mut digest, source.vm_path)
+                .expect("serializing the source path into a digest");
+        }
         let digest = format!("{:x}", digest.finalize());
         let send_id = uuid.to_string();
         match journal.reserve_send(route, args.reply_to, &send_id, &digest, now_seconds()) {
@@ -192,7 +279,7 @@ impl Discord {
             return attempt.finish(Failure::Filtered.response());
         }
         let nonce = URL_SAFE_NO_PAD.encode(uuid.as_bytes());
-        let run = self.post_text(&mut attempt, args.text, &nonce, access, deadline);
+        let run = self.post_reply(&mut attempt, &args, &nonce, access, deadline, vm);
         match timeout_at(deadline, run).await {
             // Only a receipt linked to this reservation confirms the attempt.
             // If record_post found conflicting evidence the attempt is unknown.
@@ -202,29 +289,79 @@ impl Discord {
         }
     }
 
-    async fn post_text(
+    async fn post_reply(
         &self,
         attempt: &mut Attempt<'_>,
-        text: &str,
+        args: &SendArgs<'_>,
         nonce: &str,
         mut access: ChannelAccess,
         deadline: Instant,
+        vm: Option<&dyn VmSource>,
     ) -> SendResult<()> {
         let route = attempt.route;
         let path = format!("/channels/{}/messages", route.channel_id);
         let url = format!("{}{path}", self.base);
         let payload = json!({
-            "content":text, "nonce": nonce, "enforce_nonce":true,
+            "content":args.text, "nonce": nonce, "enforce_nonce":true,
             "message_reference": {"type":0, "channel_id":route.channel_id, "message_id":attempt.parent, "fail_if_not_exists":true},
             "allowed_mentions":{"parse":[], "replied_user":false}, "flags":SUPPRESS_NOTIFICATIONS
         });
-        loop {
-            if !access.can_send {
-                return Err(Failure::Forbidden.response());
-            }
+        let staged = if let Some(source) = &args.source {
+            access.require_write()?;
+            let vm = vm.ok_or_else(|| Failure::Unavailable.response())?;
+            let permit = IMAGE_STAGING
+                .acquire()
+                .await
+                .expect("open staging semaphore");
             let revision = self
                 .fresh_trigger(attempt, &path, &access.bot, deadline)
                 .await?;
+            let bytes = vm.read(source.vm_path, deadline).await.map_err(|error| {
+                if error.is::<InvalidImageSource>() {
+                    Failure::Invalid.response()
+                } else {
+                    Failure::Unavailable.response()
+                }
+            })?;
+            let image = crate::media::prepare(bytes, false)
+                .await
+                .map_err(|error| match error {
+                    ImageError::DownloadFailed => Failure::Unavailable.response(),
+                    ImageError::Unsupported | ImageError::TooLarge => Failure::Invalid.response(),
+                })?;
+            let filename = match image.mime {
+                "image/png" => "image.png",
+                "image/jpeg" => "image.jpg",
+                _ => return Err(Failure::Invalid.response()),
+            };
+            let sha256 = Sha256::digest(&image.bytes).into();
+            access = self
+                .channel_access(route, deadline)
+                .await
+                .map_err(|e| e.response())?;
+            Some(StagedImage {
+                image,
+                filename,
+                sha256,
+                revision,
+                _permit: permit,
+            })
+        } else {
+            None
+        };
+        loop {
+            access.require_write()?;
+            let revision = self
+                .fresh_trigger(attempt, &path, &access.bot, deadline)
+                .await?;
+            if staged.as_ref().is_some_and(|s| s.revision != revision) {
+                return Err(refused("stale"));
+            }
+            let request = self.client.post(&url);
+            let request = match &staged {
+                Some(staged) => request.multipart(staged.multipart(&payload)?),
+                None => request.json(&payload),
+            };
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable.response());
             }
@@ -235,6 +372,7 @@ impl Discord {
                     attempt.parent,
                     &attempt.send_id,
                     &revision,
+                    staged.as_ref().map(|s| &s.sha256),
                     now_seconds(),
                 )
                 .map_err(unavailable)?
@@ -245,18 +383,12 @@ impl Discord {
                 return Err(Failure::Unavailable.response());
             }
             attempt.phase = Phase::Posting;
-            let resp = self
-                .client
-                .post(&url)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|error| {
-                    if error.is_connect() {
-                        attempt.phase = Phase::Checking;
-                    }
-                    Failure::Unavailable.response()
-                })?;
+            let resp = request.send().await.map_err(|error| {
+                if error.is_connect() {
+                    attempt.phase = Phase::Checking;
+                }
+                Failure::Unavailable.response()
+            })?;
             let status = resp.status();
             if status == StatusCode::TOO_MANY_REQUESTS {
                 // A restart during backoff must recover this definite rejection.
@@ -293,9 +425,21 @@ impl Discord {
             let raw = read_json(resp, REST_BYTES)
                 .await
                 .map_err(|e| e.response())?;
+            if staged.as_ref().is_some_and(|s| !s.confirmed_by(&raw)) {
+                return Err(Failure::Unavailable.response());
+            }
             let body = self
                 .confirm_post(&raw, route, &access.bot, attempt.parent, nonce)
                 .ok_or_else(|| Failure::Unavailable.response())?;
+            if staged.is_some()
+                && body["truncated_fields"].as_array().is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .any(|field| field == "text" || field == "attachments")
+                })
+            {
+                return Err(Failure::Unavailable.response());
+            }
             attempt
                 .journal
                 .record_post(
@@ -364,9 +508,6 @@ impl Discord {
             .map_err(unavailable)?
         {
             return Err(attempt.changed());
-        }
-        if has_image(&raw) {
-            return Err(Failure::Unavailable.response());
         }
         let history = self
             .get(

@@ -13,7 +13,7 @@ use crate::config::{Config, Route, valid_id};
 use crate::discord::Discord;
 use crate::gateway::Dispatch;
 use crate::journal::Journal;
-use crate::message::project;
+use crate::message::{finish_projection, project, project_fields};
 
 fn id(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| valid_id(s))
@@ -82,22 +82,80 @@ pub fn author_revision(raw: &Value, reply_to: Option<&str>) -> String {
     format!("{:x}", digest.finalize())
 }
 
-/// Check source attachments before projection can omit filenames or truncate the list.
+enum ImageKind {
+    PngOrJpeg,
+    Other,
+}
+
+fn image_kind(a: &Value) -> Option<ImageKind> {
+    let mime = a["content_type"]
+        .as_str()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let ext = a["filename"]
+        .as_str()
+        .and_then(|s| s.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+    let has_ext = |extensions: &[&str]| {
+        ext.is_some_and(|ext| extensions.iter().any(|s| ext.eq_ignore_ascii_case(s)))
+    };
+    if mime.eq_ignore_ascii_case("image/png")
+        || mime.eq_ignore_ascii_case("image/jpeg")
+        || has_ext(&["png", "jpg", "jpeg", "jfif"])
+    {
+        return Some(ImageKind::PngOrJpeg);
+    }
+    (mime
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
+        || has_ext(&[
+            "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "svg", "ico", "apng",
+            "jxl",
+        ])
+        || (mime.is_empty() && a["width"].is_u64() && a["height"].is_u64()))
+    .then_some(ImageKind::Other)
+}
+
 pub(crate) fn has_image(raw: &Value) -> bool {
-    const IMAGE_EXTENSIONS: &[&str] = &[
-        "png", "jpg", "jpeg", "jfif", "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff",
-        "svg", "ico", "apng", "jxl",
-    ];
-    items(&raw["attachments"]).iter().any(|a| {
-        let mime = a["content_type"].as_str().unwrap_or_default();
-        let suffix = a["filename"].as_str().and_then(|s| s.rsplit_once('.'));
-        mime.get(..6)
-            .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
-            || suffix.is_some_and(|(_, ext)| {
-                IMAGE_EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s))
-            })
-            || (mime.is_empty() && a["width"].is_u64() && a["height"].is_u64())
-    })
+    items(&raw["attachments"])
+        .iter()
+        .any(|a| image_kind(a).is_some())
+}
+
+pub(crate) struct ImageCandidate<'a> {
+    pub id: &'a str,
+    pub attachment: &'a Value,
+    pub size: Result<usize, &'static str>,
+}
+
+/// Select from the source before filtering optional strings or truncating descriptors.
+pub(crate) fn image_candidate(raw: &Value) -> Option<ImageCandidate<'_>> {
+    let mut first = None;
+    for attachment in items(&raw["attachments"]) {
+        let Some(id) = id(&attachment["id"]) else {
+            continue;
+        };
+        let size = match (image_kind(attachment), attachment["size"].as_u64()) {
+            (None, _) => continue,
+            (Some(ImageKind::Other), _) => Err("unsupported"),
+            (_, None | Some(0)) => Err("download_failed"),
+            (_, Some(n)) if n > crate::media::MAX_SOURCE_BYTES as u64 => Err("too_large"),
+            (_, Some(n)) => Ok(n as usize),
+        };
+        let candidate = ImageCandidate {
+            id,
+            attachment,
+            size,
+        };
+        if size.is_ok() {
+            return Some(candidate);
+        }
+        first.get_or_insert(candidate);
+    }
+    first
 }
 
 fn possible_edit(patch: &Value) -> bool {
@@ -199,7 +257,16 @@ impl Intake<'_> {
 
     fn message(&self, raw: &Value, message_id: &str, update: bool) -> Result<()> {
         let author = id(&raw["author"]["id"]);
-        let Some(mut body) = project(raw, self.route, None, self.bot_id, self.config) else {
+        let projection =
+            project_fields(raw, self.route, None, self.bot_id, self.config).and_then(|body| {
+                let candidate = if author == Some(self.bot_id) {
+                    None
+                } else {
+                    image_candidate(raw)
+                };
+                finish_projection(body, candidate.map(|c| c.id))
+            });
+        let Some(mut body) = projection else {
             let state = if raw["content"]
                 .as_str()
                 .is_some_and(|s| self.config.inbound_text(s).is_none())
@@ -227,15 +294,6 @@ impl Intake<'_> {
             }
             return Ok(());
         };
-        // Own-post receipts are descriptor-only by design. An edited message
-        // can invalidate a previously delivered text draft even if we hold it.
-        if body["author_id"] != self.bot_id && has_image(raw) {
-            eprintln!("Discord message {message_id} held for image delivery");
-            if update && self.journal.author(self.route, message_id)?.is_some() {
-                self.invalidate(message_id, author, raw, "unavailable")?;
-            }
-            return Ok(());
-        }
         if !update && body["event"] == "posted" {
             return self.record_post(raw, &body);
         }

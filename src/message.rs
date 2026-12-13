@@ -332,6 +332,20 @@ pub fn project(
     bot_id: &str,
     config: &Config,
 ) -> Option<Value> {
+    finish_projection(
+        project_fields(raw, route, channel_name, bot_id, config)?,
+        None,
+    )
+}
+
+/// Live delivery adds the verified image field before applying the same budget as history.
+pub(crate) fn project_fields(
+    raw: &Value,
+    route: &Route,
+    channel_name: Option<&str>,
+    bot_id: &str,
+    config: &Config,
+) -> Option<Value> {
     if !valid_id(bot_id) || config.routes.get(&route.channel_id) != Some(route) {
         return None;
     }
@@ -449,8 +463,21 @@ pub fn project(
         collection(raw.get("reactions"), |v| reaction(v, config)),
     );
     out["text"] = Value::String(admitted_text);
-    limit(&mut out);
-    (ascii_json_len(&out) <= ROW_LIMIT).then_some(out)
+    Some(out)
+}
+
+pub(crate) fn finish_projection(mut out: Value, attachment_id: Option<&str>) -> Option<Value> {
+    // After image staging the journal can still replace a short parent state with
+    // "unavailable". Reserve any growth before truncating the projected fields.
+    let reserve = if out.get("image").is_some() && out["reply_to"].is_string() {
+        ascii_json_len(&json!({"state":"unavailable"}))
+            .saturating_sub(ascii_json_len(&out["reply_context"]))
+    } else {
+        0
+    };
+    let row_limit = ROW_LIMIT - reserve;
+    limit(&mut out, attachment_id, row_limit);
+    (ascii_json_len(&out) <= row_limit).then_some(out)
 }
 
 fn fit_string(s: &mut String, budget: usize) {
@@ -512,9 +539,31 @@ fn obj_len(m: &Map<String, Value>) -> usize {
             .sum::<usize>()
 }
 
-fn limit(out: &mut Value) {
+// Even when optional descriptors exceed the budget, keep the chosen attachment's
+// identity across restart. Give other descriptors their remaining space in order.
+fn fit_attachments(rows: &mut Vec<Value>, id: &str, budget: usize) {
+    let selected = rows
+        .iter_mut()
+        .find(|row| row["id"] == id)
+        .expect("candidate has a projected attachment descriptor");
+    if ascii_json_len(selected) + 2 > budget {
+        *selected = json!({"id":id});
+    }
+    let mut used = 2 + ascii_json_len(selected);
+    let mut prefix_fits = true;
+    rows.retain(|row| {
+        if row["id"] == id {
+            return true;
+        }
+        used += 1 + ascii_json_len(row);
+        prefix_fits &= used <= budget;
+        prefix_fits
+    });
+}
+
+fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
     let mut size = ascii_json_len(out);
-    if size <= ROW_LIMIT {
+    if size <= row_limit {
         return;
     }
     let m = out.as_object_mut().expect("projection is an object");
@@ -548,12 +597,20 @@ fn limit(out: &mut Value) {
         size -= entry + ascii_json_len(&value);
         size += usize::from(!truncated.is_empty()) + str_len(key);
         truncated.push(Value::from(key));
-        let budget = ROW_LIMIT.saturating_sub(size + entry);
-        if fit(key, &mut value, budget) {
+        let budget = row_limit.saturating_sub(size + entry);
+        let keep = if key == "attachments"
+            && let (Some(rows), Some(id)) = (value.as_array_mut(), attachment_id)
+        {
+            fit_attachments(rows, id, budget);
+            true
+        } else {
+            fit(key, &mut value, budget)
+        };
+        if keep {
             size += entry + ascii_json_len(&value);
             m.insert(key.into(), value);
         }
-        if size <= ROW_LIMIT {
+        if size <= row_limit {
             break;
         }
     }

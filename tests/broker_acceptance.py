@@ -3,11 +3,16 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from random import Random
 import signal
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -16,6 +21,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 from uuid import UUID
 from base64 import urlsafe_b64encode
+import zlib
 
 from amused.broker import serve_local
 from amused.host import Host
@@ -30,6 +36,17 @@ SESSIONS = {
     "8100": "502975d7-ae79-4320-b154-5af11414b775",
     "8101": "397b44dc-8994-4bb1-83c6-e090e25dea13",
 }
+
+
+def test_png(width=2, height=1, pixels=b"\xff\x00\x00\x00\xff\x00"):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    stride = width * 3
+    rows = b"".join(b"\x00" + pixels[pos:pos + stride] for pos in range(0, len(pixels), stride))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def test_binary():
@@ -48,9 +65,13 @@ class DiscordPeer:
         self.seq = 1
         self.revoked = set()
         self.denied = asyncio.Event()
+        self.no_attach = set()
+        self.attach_checked = asyncio.Event()
         self.messages = {}
         self.before_fetch = {}
         self.posts = []
+        self.cdn = {}
+        self.uploads = []
         self.lose_post_response = False
 
     async def websocket(self, ws):
@@ -94,11 +115,28 @@ class DiscordPeer:
         method, target, _ = headers.split("\r\n", 1)[0].split()
         path = urlsplit(target).path
         query = parse_qs(urlsplit(target).query)
-        fields = dict(line.lower().split(": ", 1) for line in headers.split("\r\n")[1:] if ": " in line)
+        fields = {name.lower(): value for name, value in
+                  (line.split(": ", 1) for line in headers.split("\r\n")[1:] if ": " in line)}
         length = int(fields.get("content-length", 0))
-        payload = json.loads(await reader.readexactly(length)) if length else {}
+        request = await reader.readexactly(length)
+        attachment = None
+        if fields.get("content-type", "").startswith("multipart/form-data"):
+            mime = BytesParser(policy=policy.default).parsebytes(
+                ("Content-Type: " + fields["content-type"] + "\r\n\r\n").encode() + request)
+            parts = {part.get_param("name", header="content-disposition"): part for part in mime.iter_parts()}
+            assert set(parts) == {"payload_json", "files[0]"}
+            payload = json.loads(parts["payload_json"].get_payload(decode=True))
+            attachment = parts["files[0]"]
+        else:
+            payload = json.loads(request) if request else {}
         status, body = 200, {}
-        if "authorization: bot offline.fixture" not in headers.lower():
+        if path.startswith("/attachments/"):
+            assert "authorization" not in fields
+            if path in self.cdn:
+                body = self.cdn[path]
+            else:
+                status = 404
+        elif "authorization: bot offline.fixture" not in headers.lower():
             status = 401
         elif path == "/applications/@me":
             body = {"bot": {"id": "42"}, "flags": 1 << 19}
@@ -107,9 +145,14 @@ class DiscordPeer:
             if path == f"/channels/{channel}":
                 body = {"id": channel, "guild_id": "8000", "type": 0}
             elif path == f"/channels/{channel}/permissions/member/42":
+                permissions = 1 << 10 | 1 << 11 | 1 << 15 | 1 << 16
+                if channel in self.no_attach:
+                    permissions &= ~(1 << 15)
+                    self.attach_checked.set()
                 if channel in self.revoked:
                     self.denied.set()
-                body = {"permissions": str(0 if channel in self.revoked else (1 << 10 | 1 << 11 | 1 << 16))}
+                    permissions = 0
+                body = {"permissions": str(permissions)}
             elif path == f"/channels/{channel}/messages" and method == "GET":
                 after = int(query["after"][0])
                 count = int(query["limit"][0])
@@ -121,10 +164,16 @@ class DiscordPeer:
                 assert payload["allowed_mentions"]["parse"] == [] and not payload["allowed_mentions"].get("replied_user", False)
                 parent = self.messages[(channel, ref["message_id"])]
                 msg_id = str(1 + max(int(key[1]) for key in self.messages))
-                body = dict(parent, id=msg_id, author={"id": "42", "bot": True}, content=payload["content"], type=19,
+                body = dict(parent, id=msg_id, author={"id": "42", "bot": True}, content=payload.get("content", ""), type=19,
                             nonce=payload["nonce"], message_reference={"channel_id": channel, "message_id": parent["id"]},
                             referenced_message=parent, edited_timestamp=None, mentions=[], attachments=[], embeds=[],
                             timestamp=datetime.now(timezone.utc).isoformat())
+                if attachment is not None:
+                    data = attachment.get_payload(decode=True)
+                    self.uploads.append(data)
+                    body["attachments"] = [{"id": "8602", "filename": attachment.get_filename(),
+                                            "content_type": attachment.get_content_type(),
+                                            "size": len(data), "width": 2, "height": 1}]
                 self.messages[channel, msg_id] = body
                 self.posts.append(body.copy())
                 if self.lose_post_response:
@@ -150,7 +199,7 @@ class DiscordPeer:
                 status = 404
         else:
             status = 404
-        data = b"" if status == 204 else json.dumps(body).encode()
+        data = body if isinstance(body, bytes) else (b"" if status == 204 else json.dumps(body).encode())
         writer.write(f"HTTP/1.1 {status} test\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
         await writer.drain()
         writer.close()
@@ -162,7 +211,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         binary = await asyncio.to_thread(test_binary)
         peer = DiscordPeer()
         rest = await asyncio.start_server(peer.rest, "127.0.0.1", 0)
-        async with rest, serve(peer.websocket, "127.0.0.1", 0) as gateway, asyncio.timeout(90):
+        async with rest, serve(peer.websocket, "127.0.0.1", 0) as gateway, asyncio.timeout(120):
             # All three lifetimes must run the same binary, even if another
             # Cargo invocation relinks the test target during the broker test.
             with tempfile.TemporaryDirectory(dir=Path(binary).parent) as build, tempfile.TemporaryDirectory() as tmp:
@@ -189,6 +238,21 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         withdrawn = asyncio.Event()
         withdrawal_seen = asyncio.Event()
         acknowledged = False
+        vm_files = {}
+        vm_reads = []
+        received_images = []
+        rejected_images = []
+        image_admissions = 0
+        admit = Transfers._admit
+
+        def busy_on_first_image(manager, record):
+            nonlocal image_admissions
+            if record.params["op"] == "chat.image":
+                image_admissions += 1
+                if image_admissions == 1:
+                    with patch("amused.transfers.MAX_STAGED_TOTAL", 0):
+                        return admit(manager, record)
+            return admit(manager, record)
 
         def withdraw_catalog():
             nonlocal acknowledged
@@ -204,6 +268,13 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {"vm_path": path}, count
 
+        async def vm_download(transfer, record, path):
+            vm_reads.append(path)
+            data = vm_files[path]
+            total = await transfer._produce(record, data, 0)
+            transfer._check_total(record, total)
+            return {}, total
+
         def status():
             state = host.status()
             local = state["catalog"]["local"]
@@ -217,6 +288,14 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             return state
 
         class Muse:
+            async def send_image(self, data, mime, session_id, *, message, **kwargs):
+                envelope = json.loads(message.split("\n", 1)[1])
+                if envelope.get("text") == "caption with refused image":
+                    rejected_images.append(envelope["message_id"])
+                    return {"ok": False, "status": 415}
+                received_images.append((bytes(data), mime, session_id))
+                return await self.send_chat(message, session_id)
+
             async def send_chat(self, text, session_id, **kwargs):
                 header, raw = text.split("\n", 1)
                 assert header == "Discord event. Use the amused-discord skill."
@@ -226,7 +305,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 if msg.get("text") == "interrupted send":
                     await held_ack.wait()
                 # Muse receives the message but returns an invalid acknowledgement.
-                response = {} if msg.get("text") == "lost receipt" else {
+                response = {} if msg.get("text") in ("lost receipt", "lost image receipt") else {
                     "session_id": session_id, "is_thread": True, "message_id": "m-" + msg["message_id"],
                 }
                 return {"ok": True, "response": response}
@@ -300,8 +379,21 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         paused.update(author={"id": "8301", "username": "participant"}, mentions=[])
         # Simulate a catalog withdrawal in the middle of Discord preflight.
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
-        with patch.object(api, "session", return_value=Muse()), patch.object(Transfers, "_vm_upload", vm_upload):
-            async with process() as (ws, _):
+        with (patch.object(api, "session", return_value=Muse()), patch.object(Transfers, "_vm_upload", vm_upload),
+              patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
+            async with process() as (ws, proc):
+                for missing_grant in ("vm.download", "chat.image"):
+                    with patch.object(api, "operations", api.operations - {missing_grant}):
+                        async with serve_local(root / "control.sock", status, api=api, operator_uid=os.getuid(),
+                                               provider_grants={os.getuid(): {"discord"}}):
+                            while True:
+                                line = await proc.stderr.readline()
+                                self.assertTrue(line, "provider exited during grant check")
+                                self.assertNotIn(b"offline.fixture", line)
+                                if f"AMuseD denied {missing_grant}".encode() in line:
+                                    break
+                            self.assertFalse(host.providers.commands())
+                            self.assertTrue(uploads.empty() and chats.empty())
                 peer.revoked.add("8101")
                 for item in (paused, message(10, "9999", "foreign"), message(11, "8100", "private-fixture"), owner):
                     await peer.create(ws, item)
@@ -473,6 +565,100 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((receipt["state"], receipt["context_state"]), ("posted", "deleted"))
                     self.assertEqual(len(peer.posts), 3)
                     self.assertTrue(chats.empty())
+
+                    picture = test_png()
+                    cdn_path = "/attachments/8100/8501/picture.png"
+                    peer.cdn[cdn_path] = picture
+                    source = {"id": "8501", "filename": "picture.png", "content_type": "image/png",
+                              "size": len(picture), "width": 2, "height": 1,
+                              "url": f"http://127.0.0.1:{env['DISCORD_TEST_HTTP_PORT']}{cdn_path}?hm=fixture"}
+                    for index, caption in [(230, ""), (240, "return the picture")]:
+                        trigger = dict(message(index, "8100", caption), attachments=[source])
+                        await peer.create(ws, trigger)
+                        incoming = await chats.get()
+                        self.assertEqual((incoming["event"], incoming["message_id"], incoming["text"]),
+                                         ("create", trigger["id"], caption))
+                        self.assertEqual(incoming["image"], {"attachment_id": "8501", "state": "inline",
+                                         "content_type": "image/png", "width": 2, "height": 1})
+                        self.assertEqual(received_images[-1], (picture, "image/png", SESSIONS["8100"]))
+                        if index == 230:
+                            self.assertEqual(image_admissions, 2)
+                            self.assertEqual(len(received_images), 1)
+                        path = f"workspace/amused-discord/outbox/8100/{trigger['id']}/result.png"
+                        vm_files[path] = picture
+                        args = dict(channel_id="8100", reply_to=trigger["id"], send_id=str(UUID(int=index)),
+                                    source={"vm_path": path})
+                        if caption:
+                            args["text"] = "two colored pixels"
+                        peer.lose_post_response = bool(caption)
+                        result = await invoke("send", **args)
+                        self.assertEqual(result["state"], "unknown" if caption else "posted", result)
+                        self.assertEqual(peer.uploads[-1], picture)
+                        del vm_files[path]
+                        await peer.create(ws, peer.posts[-1])
+                        echo = await chats.get()
+                        self.assertEqual((echo["event"], echo["reply_to"], echo["text"]),
+                                         ("posted", trigger["id"], args.get("text", "")))
+                        self.assertEqual(echo["attachments"][0]["id"], "8602")
+                        self.assertNotIn("image", echo)
+                        replay = await invoke("send", **args)
+                        self.assertEqual((replay["state"], replay["message_id"]), ("posted", echo["message_id"]))
+                        recovery = await invoke("read", channel_id="8100", reply_to=trigger["id"])
+                        self.assertTrue(any(e.get("attachment_sha256") == sha256(picture).hexdigest()
+                                            for e in recovery["entries"]), recovery)
+                        self.assertEqual(vm_reads.count(path), 1)
+                    self.assertEqual(len(peer.uploads), 2)
+                    lost_image = dict(message(260, "8100", "lost image receipt"), attachments=[source])
+                    await peer.create(ws, lost_image)
+                    self.assertEqual((await chats.get())["message_id"], lost_image["id"])
+                    await peer.create(ws, lost_image)
+                    fence = message(270, "8100", "after lost image acknowledgement")
+                    await peer.create(ws, fence)
+                    self.assertEqual((await chats.get())["message_id"], fence["id"])
+                    self.assertEqual(len(received_images), 3)
+                    large = test_png(900, 900, Random(73).randbytes(900 * 900 * 3))
+                    self.assertGreater(len(large), 2 << 20)
+                    peer.cdn[cdn_path] = large
+                    preview = dict(message(275, "8100", "inspect the preview"),
+                                   attachments=[dict(source, size=len(large), width=900, height=900)])
+                    await peer.create(ws, preview)
+                    projected = await chats.get()
+                    self.assertEqual((projected["image"]["state"], projected["attachments"][0]["width"]),
+                                     ("preview", 900))
+                    self.assertEqual(projected["image"]["width"], projected["image"]["height"])
+                    self.assertLess(len(received_images[-1][0]), len(large))
+                    self.assertLessEqual(len(received_images[-1][0]), 2 << 20)
+                    self.assertEqual(len(received_images), 4)
+                    peer.cdn[cdn_path] = picture
+                    refused = dict(message(278, "8100", "caption with refused image"), attachments=[source])
+                    await peer.create(ws, refused)
+                    fallback = await chats.get()
+                    self.assertEqual((fallback["message_id"], fallback["text"]), (refused["id"], refused["content"]))
+                    self.assertEqual((fallback["image"]["state"], fallback["attachments"][0]["id"]),
+                                     ("unavailable", source["id"]))
+                    self.assertEqual(rejected_images, [refused["id"]])
+                    peer.no_attach.add("8101")
+                    delayed = message(280, "8101", "awaiting Attach Files")
+                    await peer.create(ws, delayed)
+                    await peer.attach_checked.wait()
+                    denied = await invoke("send", channel_id="8101", reply_to=delayed["id"],
+                                          send_id="cfb36213-6c25-4186-ac5c-d610e465528a", text="should stay local")
+                    self.assertEqual(denied, {"state": "refused", "reason": "forbidden"})
+                    fence = message(290, "8100", "other channel is ready")
+                    await peer.create(ws, fence)
+                    self.assertEqual((await chats.get())["message_id"], fence["id"])
+                    peer.no_attach.clear()
+                    self.assertEqual((await chats.get())["message_id"], delayed["id"])
+                    path = f"workspace/amused-discord/outbox/8101/{delayed['id']}/too-large.png"
+                    vm_files[path] = bytes((10 << 20) + 1)
+                    args = dict(channel_id="8101", reply_to=delayed["id"], send_id=str(UUID(int=291)),
+                                source={"vm_path": path})
+                    oversized = await invoke("send", **args)
+                    self.assertEqual(oversized, {"state": "refused", "reason": "invalid"})
+                    del vm_files[path]
+                    self.assertEqual(await invoke("send", **args), oversized)
+                    self.assertEqual(vm_reads.count(path), 1)
+                    self.assertEqual(len(peer.uploads), 2)
 
 
 if __name__ == "__main__":

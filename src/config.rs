@@ -55,6 +55,20 @@ pub fn valid_id(s: &str) -> bool {
     s.starts_with(|c: char| matches!(c, '1'..='9')) && s.parse::<u64>().is_ok()
 }
 
+pub(crate) fn valid_vm_path(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.trim().is_empty()
+        && !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+        && !path.contains(['"', '\\'])
+        && path.chars().all(|c| {
+            c == ' '
+                || !unicode_general_category::get_general_category(c)
+                    .abbreviation()
+                    .starts_with(['C', 'Z'])
+        })
+        && path.split('/').all(|c| !matches!(c, "" | "." | ".."))
+}
+
 impl Config {
     pub fn load(path: &Path, credential_dir: Option<&Path>) -> Result<Self> {
         let source = fs::read_to_string(path).context("could not read configuration")?;
@@ -66,17 +80,8 @@ impl Config {
             })?;
         ensure!(valid_id(&raw.owner_user_id), "invalid owner_user_id");
         let skills_dir = &raw.muse_skills_dir;
-        let drive_prefix = matches!(skills_dir.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
         ensure!(
-            !drive_prefix
-                && !skills_dir.trim().is_empty()
-                && skills_dir.len() + 1 + SKILL_FILE.len() <= 4096
-                && !skills_dir.contains(['"', '\\'])
-                && skills_dir.chars().all(|c| c == ' '
-                    || !unicode_general_category::get_general_category(c)
-                        .abbreviation()
-                        .starts_with(['C', 'Z']))
-                && skills_dir.split('/').all(|c| !matches!(c, "" | "." | "..")),
+            !skills_dir.trim().is_empty() && valid_vm_path(&format!("{skills_dir}/{SKILL_FILE}")),
             "muse_skills_dir must form a printable relative VM path within 4096 bytes"
         );
         ensure!(
@@ -515,6 +520,7 @@ muse_skills_dir = "workspace/custom-skills"
         assert!(valid_id("1") && valid_id("18446744073709551615"));
         for path in [
             "",
+            "   ",
             ".",
             "/tmp",
             "a/../b",
@@ -529,6 +535,14 @@ muse_skills_dir = "workspace/custom-skills"
         ] {
             assert!(load(&BASE.replace("workspace/custom-skills", path), Some(TOKEN)).is_err());
         }
+        let longest_dir = "x".repeat(4096 - 1 - SKILL_FILE.len());
+        assert!(
+            load(
+                &BASE.replace("workspace/custom-skills", &longest_dir),
+                Some(TOKEN)
+            )
+            .is_ok()
+        );
         for bad in [
             BASE.replace("8000", "bad"),
             BASE.replace("8100", "0"),

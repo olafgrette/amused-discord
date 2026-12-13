@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+mod inbound_image;
 mod mutation;
 mod recovery;
 mod send;
@@ -22,6 +23,8 @@ const REST_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Discord {
     client: Client,
+    cdn: Client,
+    cdn_origin: String,
     config: Arc<Config>,
     base: String,
     mutation_lock: tokio::sync::Mutex<()>,
@@ -30,6 +33,7 @@ pub struct Discord {
 pub(crate) enum DeliveryView {
     Ready {
         body: Value,
+        image: Option<crate::media::PreparedImage>,
         observation: Option<SourceRevision>,
     },
     Withhold {
@@ -145,8 +149,16 @@ impl Discord {
             .no_proxy()
             .build()
             .map_err(|_| anyhow!("could not initialize Discord HTTP client"))?;
+        let cdn = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .map_err(|_| anyhow!("could not initialize attachment HTTP client"))?;
         Ok(Self {
             client,
+            cdn,
+            cdn_origin: "https://cdn.discordapp.com".into(),
             config,
             base: API.into(),
             mutation_lock: tokio::sync::Mutex::new(()),
@@ -160,6 +172,18 @@ impl Discord {
     pub async fn invoke_with_journal(
         &self,
         journal: Option<&Journal>,
+        command: &str,
+        args: &Value,
+        budget: Duration,
+    ) -> Value {
+        self.invoke_scoped(journal, None, command, args, budget)
+            .await
+    }
+
+    pub(crate) async fn invoke_scoped(
+        &self,
+        journal: Option<&Journal>,
+        vm: Option<&dyn crate::vm_source::VmSource>,
         command: &str,
         args: &Value,
         budget: Duration,
@@ -180,7 +204,7 @@ impl Discord {
                 return Failure::Unavailable.response();
             };
             let result = if command == "discord.send" {
-                self.send_text(journal, args, deadline).await
+                self.send_text(journal, args, deadline, vm).await
             } else {
                 self.change_post(journal, command, args, deadline).await
             };
@@ -240,103 +264,150 @@ impl Discord {
 
     /// A pending envelope may outlive its source, its quoted parent, a
     /// permission grant, or the privacy policy that first admitted its text.
-    pub(crate) async fn delivery_view(&self, route: &Route, queued: &Value) -> DeliveryView {
-        let deadline = Instant::now() + Duration::from_secs(8);
+    pub(crate) async fn delivery_view(
+        &self,
+        route: &Route,
+        item: &crate::journal::Item,
+    ) -> DeliveryView {
+        let queued = &item.body;
+        let deadline = Instant::now() + Duration::from_secs(30);
         let check = async {
-            if self.route(&route.channel_id)? != route {
-                return Err(Failure::Forbidden);
-            }
-            let bot = self.bot_with_content_access(deadline).await?;
-            let channel = self.channel(route, deadline).await?;
-            self.history_permission(&channel, &bot, deadline).await?;
-            if queued.get("text").is_none() {
-                return Ok(DeliveryView::Ready {
-                    body: queued.clone(),
-                    observation: None,
-                });
-            }
-            let id = queued["message_id"]
-                .as_str()
-                .filter(|id| valid_id(id))
-                .ok_or(Failure::Invalid)?;
-            let raw = match self.get_message(route, id, deadline).await {
-                Err(Failure::Missing) => {
+            let mut staged = None;
+            loop {
+                if self.route(&route.channel_id)? != route {
+                    return Err(Failure::Forbidden);
+                }
+                let bot = self.bot_with_content_access(deadline).await?;
+                let channel = self.channel(route, deadline).await?;
+                let permissions = self.history_permission(&channel, &bot, deadline).await?;
+                let send = if matches!(channel["type"].as_u64(), Some(10..=12)) {
+                    1 << 38
+                } else {
+                    1 << 11
+                };
+                let required = send | (1 << 15); // ATTACH_FILES
+                if permissions & required != required {
+                    return Err(Failure::Forbidden);
+                }
+                if queued.get("text").is_none() {
+                    return Ok(DeliveryView::Ready {
+                        body: queued.clone(),
+                        image: None,
+                        observation: None,
+                    });
+                }
+                let id = queued["message_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or(Failure::Invalid)?;
+                let raw = match self.get_message(route, id, deadline).await {
+                    Err(Failure::Missing) => {
+                        return Ok(DeliveryView::Withhold {
+                            state: "deleted",
+                            edited_at: None,
+                        });
+                    }
+                    result => result?,
+                };
+                if raw["id"] != id
+                    || raw["author"]["id"] != queued["author_id"]
+                    || raw["channel_id"] != route.channel_id
+                    || raw
+                        .get("guild_id")
+                        .is_some_and(|guild| guild != &route.guild_id)
+                {
                     return Ok(DeliveryView::Withhold {
-                        state: "deleted",
+                        state: "unavailable",
                         edited_at: None,
                     });
                 }
-                result => result?,
-            };
-            if raw["id"] != id
-                || raw["author"]["id"] != queued["author_id"]
-                || raw["channel_id"] != route.channel_id
-                || raw
-                    .get("guild_id")
-                    .is_some_and(|guild| guild != &route.guild_id)
-            {
-                return Ok(DeliveryView::Withhold {
-                    state: "unavailable",
-                    edited_at: None,
-                });
-            }
-            let edited_at = crate::message::timestamp(&raw["edited_timestamp"]).map(str::to_owned);
-            let needs_pixels = raw["author"]["id"] != bot && crate::intake::has_image(&raw);
-            let fresh = if needs_pixels {
-                None
-            } else {
-                project(&raw, route, channel["name"].as_str(), &bot, &self.config)
-            };
-            let Some(mut body) = fresh else {
-                let filtered = !raw["webhook_id"].is_null()
-                    || raw["content"]
-                        .as_str()
-                        .is_some_and(|s| self.config.inbound_text(s).is_none());
-                let state = if filtered { "filtered" } else { "unavailable" };
+                let edited_at =
+                    crate::message::timestamp(&raw["edited_timestamp"]).map(str::to_owned);
+                let fresh = crate::message::project_fields(
+                    &raw,
+                    route,
+                    channel["name"].as_str(),
+                    &bot,
+                    &self.config,
+                );
+                let Some(mut body) = fresh else {
+                    let filtered = !raw["webhook_id"].is_null()
+                        || raw["content"]
+                            .as_str()
+                            .is_some_and(|s| self.config.inbound_text(s).is_none());
+                    let state = if filtered { "filtered" } else { "unavailable" };
+                    if queued["event"] == "update" {
+                        let revision =
+                            format!("{state}:{}", crate::intake::author_revision(&raw, None));
+                        let body = json!({
+                            "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
+                            "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
+                            "context_state": state,
+                        });
+                        return Ok(DeliveryView::Ready {
+                            body,
+                            image: None,
+                            observation: Some(SourceRevision {
+                                revision,
+                                edited_at,
+                            }),
+                        });
+                    }
+                    return Ok(DeliveryView::Withhold { state, edited_at });
+                };
+                // A REST row can omit the referenced message. Its author is
+                // immutable, so a verified same-parent bot reply still addresses us.
+                if body["event"] == "create"
+                    && body["type"] == 19
+                    && body["reply_to"].is_string()
+                    && body["reply_to"] == queued["reply_to"]
+                    && queued["reply_context"]["author_id"].as_str() == Some(bot.as_str())
+                {
+                    body["is_direct_address"] = true.into();
+                }
                 if queued["event"] == "update" {
-                    let revision =
-                        format!("{state}:{}", crate::intake::author_revision(&raw, None));
-                    let body = json!({
-                        "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
-                        "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
-                        "context_state": state,
-                    });
-                    return Ok(DeliveryView::Ready {
-                        body,
-                        observation: Some(SourceRevision {
-                            revision,
-                            edited_at,
-                        }),
+                    body["event"] = "update".into();
+                } else if queued["event"] != body["event"] {
+                    return Ok(DeliveryView::Withhold {
+                        state: "unavailable",
+                        edited_at,
                     });
                 }
-                return Ok(DeliveryView::Withhold { state, edited_at });
-            };
-            // A REST row can omit the referenced message. Its author is
-            // immutable, so a verified same-parent bot reply still addresses us.
-            if body["event"] == "create"
-                && body["type"] == 19
-                && body["reply_to"].is_string()
-                && body["reply_to"] == queued["reply_to"]
-                && queued["reply_context"]["author_id"].as_str() == Some(bot.as_str())
-            {
-                body["is_direct_address"] = true.into();
-            }
-            if queued["event"] == "update" {
-                body["event"] = "update".into();
-            } else if queued["event"] != body["event"] {
-                return Ok(DeliveryView::Withhold {
-                    state: "unavailable",
-                    edited_at,
+                let revision = crate::intake::author_revision(&raw, body["reply_to"].as_str());
+                let candidate = if body["author_id"] == bot {
+                    None
+                } else {
+                    crate::intake::image_candidate(&raw)
+                };
+                let mut image = None;
+                if item.matches_revision(&revision)
+                    && let Some(candidate) = &candidate
+                {
+                    let decision = if item.image_refused {
+                        inbound_image::Decision::Deliver(Err("download_failed"))
+                    } else {
+                        inbound_image::stage(self, route, candidate, &mut staged).await
+                    };
+                    match decision {
+                        inbound_image::Decision::Recheck => continue,
+                        inbound_image::Decision::Wait => return Ok(DeliveryView::Wait),
+                        inbound_image::Decision::Deliver(result) => {
+                            body["image"] = inbound_image::metadata(candidate.id, &result);
+                            image = result.ok();
+                        }
+                    }
+                }
+                let body = crate::message::finish_projection(body, candidate.map(|c| c.id))
+                    .ok_or(Failure::Unavailable)?;
+                return Ok(DeliveryView::Ready {
+                    body,
+                    image,
+                    observation: Some(SourceRevision {
+                        revision,
+                        edited_at,
+                    }),
                 });
             }
-            let revision = crate::intake::author_revision(&raw, body["reply_to"].as_str());
-            Ok(DeliveryView::Ready {
-                body,
-                observation: Some(SourceRevision {
-                    revision,
-                    edited_at,
-                }),
-            })
         };
         match timeout_at(deadline, check).await {
             Ok(Ok(view)) => view,
@@ -369,6 +440,7 @@ impl Discord {
     pub(crate) fn loopback(config: Arc<Config>, port: u16) -> Self {
         let mut discord = Self::new(config).unwrap();
         discord.base = format!("http://127.0.0.1:{port}");
+        discord.cdn_origin = discord.base.clone();
         discord
     }
 

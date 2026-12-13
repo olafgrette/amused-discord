@@ -7,6 +7,52 @@ use uuid::Uuid;
 
 const NOW: i64 = 1_767_225_600;
 
+#[test]
+fn a_confirmed_image_refusal_survives_restart_and_changes_the_next_claim() {
+    let (root, journal, route) = setup();
+    let body = envelope(&route, "create", "30");
+    journal.enqueue(&route, "original", &body, NOW).unwrap();
+    let first = head(&journal, &route, NOW);
+    assert!(journal.claim_item(&route, &first, NOW).unwrap());
+    journal
+        .settle(first.id, Delivery::RetryAsText, NOW)
+        .unwrap();
+    drop(journal);
+
+    let journal = Journal::open(&root.path().join("state")).unwrap();
+    let fallback = head(&journal, &route, NOW + 2);
+    assert_eq!(fallback.id, first.id);
+    assert!(fallback.image_refused);
+    assert!(!journal.claim_item(&route, &first, NOW + 2).unwrap());
+    assert!(journal.claim_item(&route, &fallback, NOW + 2).unwrap());
+    journal.accept(fallback.id, "caption-ack", NOW + 2).unwrap();
+    assert!(journal.peek(&route, NOW + 2).unwrap().is_none());
+}
+
+#[test]
+fn transient_image_failures_retry_before_falling_back_across_restart() {
+    let (root, journal, route) = setup();
+    journal
+        .enqueue(&route, "original", &envelope(&route, "create", "30"), NOW)
+        .unwrap();
+    for (now, delay) in [(NOW, 1), (NOW + 1, 2)] {
+        let item = head(&journal, &route, now);
+        assert!(!item.image_refused);
+        assert!(journal.claim_item(&route, &item, now).unwrap());
+        journal.settle(item.id, Delivery::RetryImage, now).unwrap();
+        assert!(journal.peek(&route, now + delay - 1).unwrap().is_none());
+    }
+    drop(journal);
+    let journal = Journal::open(&root.path().join("state")).unwrap();
+    let item = head(&journal, &route, NOW + 3);
+    assert!(!item.image_refused);
+    assert!(journal.claim_item(&route, &item, NOW + 3).unwrap());
+    journal
+        .settle(item.id, Delivery::RetryImage, NOW + 3)
+        .unwrap();
+    assert!(head(&journal, &route, NOW + 3).image_refused);
+}
+
 fn route(channel: &str, session: u128) -> Route {
     Route {
         guild_id: "8000".into(),

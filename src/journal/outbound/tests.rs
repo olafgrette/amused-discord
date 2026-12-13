@@ -40,7 +40,7 @@ fn reserve(j: &Journal, r: &Route, id: &str) {
 
 fn start(j: &Journal, r: &Route, id: &str) {
     reserve(j, r, id);
-    assert!(j.start_post(r, "30", id, "original", NOW).unwrap());
+    assert!(j.start_post(r, "30", id, "original", None, NOW).unwrap());
 }
 
 fn settle_head(j: &Journal, r: &Route) {
@@ -113,7 +113,10 @@ fn overflow_deletion_and_filter_disable_the_final_post_transition() {
             }
         }
         assert_eq!(j.target_state(&r, "30", NOW).unwrap(), reason);
-        assert!(!j.start_post(&r, "30", FIRST, "original", NOW).unwrap());
+        assert!(
+            !j.start_post(&r, "30", FIRST, "original", None, NOW)
+                .unwrap()
+        );
     }
 }
 
@@ -173,6 +176,75 @@ fn restart_reconciles_only_dispatched_attempts_and_retains_unknowns() {
     let rows = j.entries(&r, "30", 0, 50).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, json!({"state":"unknown","send_id":SECOND}));
+}
+
+#[test]
+fn image_digest_commits_with_dispatch_and_survives_restart_and_receipt_linkage() {
+    let (dir, j, r) = setup();
+    admit(&j, &r);
+    reserve(&j, &r, FIRST);
+    reserve(&j, &r, SECOND);
+    let hash = [0xabu8; 32];
+    assert!(
+        !j.start_post(&r, "30", FIRST, "other revision", Some(&hash), NOW)
+            .unwrap()
+    );
+    assert!(
+        j.start_post(&r, "30", SECOND, "original", Some(&hash), NOW)
+            .unwrap()
+    );
+    assert!(j.post_rejected(&r, SECOND, NOW).unwrap());
+    assert!(
+        !j.start_post(&r, "30", SECOND, "original", Some(&[1; 32]), NOW)
+            .unwrap()
+    );
+    assert!(
+        j.start_post(&r, "30", SECOND, "original", Some(&hash), NOW)
+            .unwrap()
+    );
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    let rows = j.entries(&r, "30", 0, 10).unwrap();
+    assert_eq!(
+        rows[0].1,
+        json!({"state":"refused","reason":"interrupted_before_post","send_id":FIRST})
+    );
+    assert_eq!(
+        rows[1].1,
+        json!({"state":"unknown","send_id":SECOND,"attachment_sha256":"ab".repeat(32)})
+    );
+    let mut post = body(&r, "50", "posted", true);
+    post["attachments"] = json!([{"id":"60","filename":"image.png"}]);
+    j.record_post(&r, "image", &post, Some(SECOND), NOW)
+        .unwrap();
+    let rows = j.entries(&r, "30", 0, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].1["attachment_sha256"], "ab".repeat(32));
+    assert_eq!(rows[1].1["attachments"], post["attachments"]);
+    assert_eq!(rows[1].1["message_id"], "50");
+}
+
+#[test]
+fn version_one_text_reservations_survive_the_image_migration() {
+    let (dir, j, r) = setup();
+    admit(&j, &r);
+    start(&j, &r, FIRST);
+    j.db()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE outbound_entries DROP COLUMN attachment_sha256; PRAGMA user_version=1;",
+        )
+        .unwrap();
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(
+        j.reserve_send(&r, "30", FIRST, "digest", NOW).unwrap(),
+        Some(json!({"state":"unknown"}))
+    );
+    assert_eq!(
+        j.entries(&r, "30", 0, 10).unwrap()[0].1,
+        json!({"state":"unknown","send_id":FIRST})
+    );
 }
 
 #[test]

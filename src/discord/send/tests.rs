@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 const SEND: &str = "13202c52-10e4-41f3-97bd-04b986837334";
 const CONTENT: &str = "Hello <@42> @everyone!";
 const PARENT: &str = "100";
+const ATTACH_FILES: u64 = 1 << 15;
 const READ_HISTORY: u64 = (1 << 10) | (1 << 16);
 const HISTORY: &str = "/channels/81/messages?after=100&limit=51";
 
@@ -52,6 +53,7 @@ struct State {
     grants: usize,
     scans: usize,
     posts: Vec<Value>,
+    uploads: Vec<(String, Vec<u8>)>,
 }
 
 struct Fixture {
@@ -95,7 +97,7 @@ impl Fixture {
         let journal = Arc::new(Journal::open(&root.path().join("state")).unwrap());
         let state = Arc::new(Mutex::new(State {
             channel_type: 11,
-            grant: READ_HISTORY | (1 << 38),
+            grant: READ_HISTORY | (1 << 38) | ATTACH_FILES,
             parent: message(PARENT, "84", "original question"),
             later: json!([]),
             responses: VecDeque::new(),
@@ -103,6 +105,7 @@ impl Fixture {
             grants: 0,
             scans: 0,
             posts: vec![],
+            uploads: vec![],
         }));
         let server_state = state.clone();
         let server = tokio::spawn(async move {
@@ -150,7 +153,12 @@ impl Fixture {
 
     async fn call(&self, args: &Value) -> Value {
         self.discord
-            .send_text(&self.journal, args, Instant::now() + Duration::from_secs(4))
+            .send_text(
+                &self.journal,
+                args,
+                Instant::now() + Duration::from_secs(4),
+                None,
+            )
             .await
     }
 
@@ -159,7 +167,7 @@ impl Fixture {
         let discord = self.discord.clone();
         tokio::spawn(async move {
             discord
-                .send_text(&journal, &args(), Instant::now() + budget)
+                .send_text(&journal, &args(), Instant::now() + budget, None)
                 .await
         })
     }
@@ -173,15 +181,18 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
         return;
     };
     let mut length = 0;
+    let mut content_type = String::new();
     loop {
         line.clear();
         if conn.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
             break;
         }
-        if let Some((key, value)) = line.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap();
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = value.trim().to_owned();
+            }
         }
     }
     let mut body = vec![0; length];
@@ -204,7 +215,11 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
                 Some((200, state.later.clone()))
             }
             "/channels/81/messages" => {
-                state.posts.push(serde_json::from_slice(&body).unwrap());
+                if content_type.starts_with("multipart/form-data;") {
+                    state.uploads.push((content_type, body));
+                } else {
+                    state.posts.push(serde_json::from_slice(&body).unwrap());
+                }
                 state
                     .responses
                     .pop_front()
@@ -238,6 +253,17 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
 }
 
 #[tokio::test]
+async fn old_text_argument_digest_still_matches() {
+    let f = Fixture::new().await;
+    let old_digest = "3152112759ad0aa8eb66bbeba4d36edc2054fbf68136571806705b25472907d5";
+    f.journal
+        .reserve_send(f.route(), PARENT, SEND, old_digest, now_seconds())
+        .unwrap();
+    assert_eq!(f.call(&args()).await, json!({"state":"pending"}));
+    assert!(f.state.lock().unwrap().posts.is_empty());
+}
+
+#[tokio::test]
 async fn racing_duplicate_and_replay_share_one_post_and_recheck_access() {
     let f = Fixture::new().await;
     f.admit(now_seconds());
@@ -260,10 +286,21 @@ async fn racing_duplicate_and_replay_share_one_post_and_recheck_access() {
     assert_eq!(receipt["text"], "Discord-confirmed text");
     f.state.lock().unwrap().grant = READ_HISTORY;
     assert_eq!(f.call(&args()).await, receipt);
+    let lookup = f
+        .discord
+        .invoke_with_journal(
+            Some(&f.journal),
+            "discord.read",
+            &json!({"channel_id":"81","reply_to":PARENT}),
+            Duration::from_secs(4),
+        )
+        .await;
+    assert_eq!(lookup["entries"][0]["message_id"], receipt["message_id"]);
+    assert_eq!(lookup["entries"][0]["send_id"], SEND);
     f.state.lock().unwrap().grant = 1 << 10;
     assert_eq!(f.call(&args()).await, refused("forbidden"));
     let state = f.state.lock().unwrap();
-    assert_eq!(state.grants, 5);
+    assert_eq!(state.grants, 6);
     assert_eq!(state.scans, 1);
     assert_eq!(state.posts.len(), 1);
     let payload = &state.posts[0];
@@ -282,7 +319,7 @@ async fn racing_duplicate_and_replay_share_one_post_and_recheck_access() {
 }
 
 #[tokio::test]
-async fn create_requires_the_channel_or_thread_write_permission() {
+async fn text_create_requires_attach_files_and_the_channel_or_thread_write_permission() {
     for channel_type in [0, 10, 11, 12] {
         let f = Fixture::new().await;
         f.admit(now_seconds());
@@ -294,22 +331,31 @@ async fn create_requires_the_channel_or_thread_write_permission() {
         {
             let mut state = f.state.lock().unwrap();
             state.channel_type = channel_type;
-            state.grant = READ_HISTORY | (1 << wrong);
+            state.grant = READ_HISTORY | ATTACH_FILES | (1 << wrong);
         }
         assert_eq!(f.call(&args()).await, refused("forbidden"));
         assert!(f.state.lock().unwrap().posts.is_empty());
         f.state.lock().unwrap().grant = READ_HISTORY | (1 << required);
         let mut fresh = args();
         fresh["send_id"] = Uuid::from_u128(1).to_string().into();
+        assert_eq!(f.call(&fresh).await, refused("forbidden"));
+        assert!(f.state.lock().unwrap().posts.is_empty());
+        f.state.lock().unwrap().grant |= ATTACH_FILES;
+        fresh["send_id"] = Uuid::from_u128(2).to_string().into();
         assert_eq!(f.call(&fresh).await["state"], "posted");
         let state = f.state.lock().unwrap();
-        assert_eq!((state.grants, state.posts.len()), (2, 1));
+        assert_eq!((state.grants, state.posts.len()), (3, 1));
     }
 }
 
 #[tokio::test]
 async fn definite_rate_limit_rechecks_freshness_and_rights() {
-    for failure in [None, Some("stale"), Some("forbidden")] {
+    for (failure, revoked) in [
+        (None, 0),
+        (Some("stale"), 0),
+        (Some("forbidden"), ATTACH_FILES),
+        (Some("forbidden"), 1 << 38),
+    ] {
         let f = Fixture::new().await;
         f.admit(now_seconds());
         f.responses([Some((429, json!({"retry_after":0})))]);
@@ -321,10 +367,9 @@ async fn definite_rate_limit_rechecks_freshness_and_rights() {
             .unwrap();
         {
             let mut state = f.state.lock().unwrap();
-            match failure {
-                Some("stale") => state.later = json!([message("102", "84", "correction")]),
-                Some("forbidden") => state.grant = READ_HISTORY,
-                _ => (),
+            state.grant &= !revoked;
+            if failure == Some("stale") {
+                state.later = json!([message("102", "84", "correction")]);
             }
         }
         release.send(()).unwrap();
@@ -564,16 +609,23 @@ async fn edits_expiry_filtered_human_and_scope_mismatch_refuse_before_post() {
 #[tokio::test]
 async fn an_image_added_after_admission_makes_the_text_draft_stale() {
     let image = json!([{"id":"200", "filename":"photo.png", "content_type":"image/png"}]);
-    for (already_present, reason) in [(false, "stale"), (true, "unavailable")] {
+    for already_present in [false, true] {
         let f = Fixture::new().await;
         if already_present {
             f.state.lock().unwrap().parent["attachments"] = image.clone();
         }
         f.admit(now_seconds());
         f.state.lock().unwrap().parent["attachments"] = image.clone();
-        assert_eq!(f.call(&args()).await, refused(reason));
-        let state = f.state.lock().unwrap();
-        assert_eq!((state.scans, state.posts.len()), (0, 0));
+        let result = f.call(&args()).await;
+        if already_present {
+            assert_eq!(result["state"], "posted");
+        } else {
+            assert_eq!(result, refused("stale"));
+        }
+        assert_eq!(
+            f.state.lock().unwrap().posts.len(),
+            usize::from(already_present)
+        );
     }
 }
 
@@ -758,3 +810,5 @@ async fn recovery_read_hides_a_trigger_deleted_during_its_rest_fetch() {
         json!({"state":"deleted","message_id":PARENT})
     );
 }
+
+mod images;

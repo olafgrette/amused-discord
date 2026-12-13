@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 1, "unknown Discord journal schema");
+    ensure!(version <= 2, "unknown Discord journal schema");
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS reply_targets (
             envelope_id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE,
@@ -53,7 +53,13 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     )?;
     if version == 0 {
         migrate_posts(&tx)?;
-        tx.pragma_update(None, "user_version", 1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "ALTER TABLE outbound_entries ADD COLUMN attachment_sha256 BLOB
+             CHECK (attachment_sha256 IS NULL OR length(attachment_sha256)=32);",
+        )?;
+        tx.pragma_update(None, "user_version", 2)?;
     }
     tx.commit()?;
     Ok(())
@@ -316,6 +322,7 @@ impl Journal {
         parent: &str,
         send_id: &str,
         revision: &str,
+        attachment_sha256: Option<&[u8; 32]>,
         now: i64,
     ) -> Result<bool> {
         self.transaction(now, |tx| {
@@ -324,14 +331,17 @@ impl Journal {
                 return Ok(false);
             };
             let started = tx.execute(
-                "UPDATE outbound_entries SET post_started=1 WHERE guild_id=?1 AND channel_id=?2
-                 AND session_id=?3 AND parent=?4 AND send_id=?5 AND state='pending' AND post_started=0",
+                "UPDATE outbound_entries SET post_started=1,attachment_sha256=?6
+                 WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent=?4 AND send_id=?5
+                 AND state='pending' AND post_started=0
+                 AND (attachment_sha256 IS NULL OR attachment_sha256 IS ?6)",
                 params![
                     route.guild_id,
                     route.channel_id,
                     route.session_id.to_string(),
                     parent,
-                    send_id
+                    send_id,
+                    attachment_sha256.map(|hash| hash.as_slice()),
                 ],
             )? == 1;
             if started {
@@ -440,7 +450,9 @@ impl Journal {
         // A matched attempt and receipt appear together at the receipt's stable
         // position. Unmatched attempts stay visible even after other replies.
         let mut q = db.prepare(
-            "SELECT e.position,e.result,coalesce(e.send_id,a.send_id) FROM outbound_entries e
+            "SELECT e.position,e.result,coalesce(e.send_id,a.send_id),
+             nullif(lower(hex(coalesce(e.attachment_sha256,a.attachment_sha256))), '')
+             FROM outbound_entries e
              LEFT JOIN outbound_entries a ON a.receipt_position=e.position
              WHERE e.guild_id=?1 AND e.channel_id=?2 AND e.session_id=?3 AND e.parent=?4
              AND e.position>?5 AND e.receipt_position IS NULL ORDER BY e.position LIMIT ?6",
@@ -458,6 +470,9 @@ impl Journal {
             let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
             if let Some(id) = row.get::<_, Option<String>>(2)? {
                 value["send_id"] = id.into()
+            }
+            if let Some(hash) = row.get::<_, Option<String>>(3)? {
+                value["attachment_sha256"] = hash.into()
             }
             entries.push((row.get(0)?, value));
         }

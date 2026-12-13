@@ -429,10 +429,10 @@ async fn partial_edits_use_only_the_scoped_fetch_and_invalidate_on_error() {
 }
 
 #[tokio::test]
-async fn media_is_held_and_own_receipts_carry_only_safe_descriptors() {
+async fn image_creates_edits_and_own_receipts_queue_safe_descriptors() {
     let f = Fixture::new().await;
     let mut pic = message("8201", OWNER, "caption");
-    let attachment = json!({"id":"8500","filename":"withheld.PnG","content_type":"application/octet-stream",
+    let attachment = json!({"id":"8500","filename":"withheld.PnG","size":70,"content_type":"application/octet-stream",
         "url":"https://cdn.discordapp.com/attachments/8/9/x.png?hm=secret","description":"withheld"});
     pic["attachments"] = json!([attachment]);
     let mut own = pic.clone();
@@ -452,22 +452,27 @@ async fn media_is_held_and_own_receipts_carry_only_safe_descriptors() {
     ])
     .await;
     let rows = f.drain(CHANNEL);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["event"], "posted");
-    assert_eq!(
-        rows[0]["attachments"],
-        json!([{"id":"8500","content_type":"application/octet-stream"}])
+    assert_eq!(rows.len(), 4);
+    let descriptor = json!([{"id":"8500","content_type":"application/octet-stream","size":70}]);
+    assert_eq!(rows[0]["attachments"], descriptor);
+    assert_eq!(rows[0]["event"], "create");
+    assert_eq!(rows[0]["text"], "caption");
+    assert_eq!(rows[1]["text"], "");
+    assert_eq!(rows[2]["event"], "posted");
+    assert_eq!(rows[2]["attachments"], descriptor);
+    assert!(
+        rows.iter()
+            .all(|body| body.get("image").is_none() && !body.to_string().contains("secret"))
     );
-    assert_eq!(rows[1]["event"], "create");
     pic["id"] = "8200".into();
+    pic["content"] = "".into();
     f.ingest(vec![event("MESSAGE_UPDATE", pic)]).await;
-    assert_eq!(
-        f.drain(CHANNEL),
-        [
-            json!({"v":1,"event":"update","guild_id":"8000","channel_id":CHANNEL,
-        "message_id":"8200","author_id":OWNER,"is_owner_message":true,"context_state":"unavailable"})
-        ]
-    );
+    let edited = f.drain(CHANNEL);
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0]["event"], "update");
+    assert_eq!(edited[0]["text"], "");
+    assert_eq!(edited[0]["attachments"], descriptor);
+    assert!(edited[0].get("image").is_none());
 }
 
 #[test]
@@ -516,4 +521,21 @@ fn revision_tracks_only_full_author_content_and_poll_definitions() {
     raw["attachments"].as_array_mut().unwrap().reverse();
     assert_ne!(author_revision(&raw, Some("81")), digest);
     assert_ne!(author_revision(&copy, None), digest);
+}
+
+#[tokio::test]
+async fn queued_image_identity_survives_descriptor_truncation() {
+    let fixture = Fixture::new().await;
+    let mut raw = message("8205", OWNER, &"🎵".repeat(6000));
+    raw["attachments"] = json!([
+        {"id":"84","filename":"log.txt","description":"x".repeat(59000)},
+        {"id":"85","filename":"p.png","size":73,"url":"https://cdn.discordapp.com/attachments/8100/85/p.png?hm=signature"}
+    ]);
+    fixture.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
+    let rows = fixture.drain(CHANNEL);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["attachments"], json!([{"id":"85"}]));
+    assert!(crate::message::ascii_json_len(&rows[0]) <= 60 * 1024);
+    assert!(rows[0].get("image").is_none());
+    assert!(!rows[0].to_string().contains("signature"));
 }
