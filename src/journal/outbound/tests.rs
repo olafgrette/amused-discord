@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use tempfile::TempDir;
@@ -367,9 +368,23 @@ fn unrelated_receipts_never_resolve_an_unknown_or_unstarted_attempt() {
         session_id: Uuid::from_u128(99),
         ..r.clone()
     };
-    j.record_post(&remap, "own", &post, Some(FIRST), NOW)
-        .unwrap();
+    j.record_post(&remap, "own", &post, None, NOW).unwrap();
     assert!(j.entries(&remap, "30", 0, 50).unwrap().is_empty());
+    for foreign in [
+        Route {
+            guild_id: "11".into(),
+            ..remap.clone()
+        },
+        Route {
+            channel_id: "21".into(),
+            ..remap.clone()
+        },
+    ] {
+        let own = body(&foreign, "54", "posted", true);
+        j.record_post(&foreign, "independent", &own, Some(FIRST), NOW)
+            .unwrap();
+        assert_eq!(j.peek(&foreign, NOW).unwrap().unwrap().body, own);
+    }
     let mut wrong = post;
     wrong["message_id"] = "53".into();
     wrong["reply_to"] = "39".into();
@@ -386,6 +401,219 @@ fn unrelated_receipts_never_resolve_an_unknown_or_unstarted_attempt() {
     j.maintain(NOW + RETENTION).unwrap();
     assert_eq!(j.entries(&r, "30", 0, 50).unwrap().len(), 2);
     assert_eq!(j.post_state(&r, "50").unwrap(), None);
+}
+
+#[test]
+fn a_revoked_proactive_grant_recovers_its_receipt_without_an_echo() {
+    let (dir, j, route) = setup();
+    assert!(
+        j.offer_proactive(&route, FIRST, None, DEFAULT_COOLDOWN, NOW)
+            .unwrap()
+    );
+    assert!(matches!(
+        j.reserve_proactive(&route, FIRST, "draft", NOW).unwrap(),
+        ProactiveReservation::Claimed { .. }
+    ));
+    assert!(j.start_proactive_post(&route, FIRST, NOW).unwrap());
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    j.reconcile_proactive_routes(&[], NOW + 1).unwrap();
+    let mut own = body(&route, "50", "posted", true);
+    own["type"] = 0.into();
+    own["reply_to"] = Value::Null;
+    for nonce in [Some(FIRST), None, Some(FIRST)] {
+        j.record_post(&route, "late", &own, nonce, NOW + 2).unwrap();
+    }
+    let result = j
+        .finish_send(&route, FIRST, &json!({"state":"unknown"}), NOW + 2)
+        .unwrap();
+    assert_eq!(result["message_id"], "50");
+    assert_eq!(result["text"], own["text"]);
+    assert!(j.peek(&route, NOW + 2).unwrap().is_none());
+    own["message_id"] = "51".into();
+    j.record_post(&route, "independent", &own, Some(SECOND), NOW + 2)
+        .unwrap();
+    assert_eq!(j.peek(&route, NOW + 2).unwrap().unwrap().body, own);
+}
+
+#[test]
+fn remapped_reply_preserves_the_canonical_edit_without_a_late_echo() {
+    for edited_on_original in [true, false] {
+        let (_dir, j, route) = setup();
+        let replacement = Route {
+            session_id: Uuid::from_u128(2),
+            ..route.clone()
+        };
+        admit(&j, &route);
+        settle_head(&j, &route);
+        start(&j, &route, FIRST);
+        let mut edit = body(&route, "50", "update", true);
+        edit["text"] = "new text".into();
+        j.enqueue(
+            if edited_on_original {
+                &route
+            } else {
+                &replacement
+            },
+            "edit",
+            &edit,
+            NOW,
+        )
+        .unwrap();
+        let own = body(&route, "50", "posted", true);
+        j.record_post(&replacement, "late create", &own, Some(FIRST), NOW)
+            .unwrap();
+        let receipt = j
+            .finish_send(&route, FIRST, &json!({"state":"unknown"}), NOW)
+            .unwrap();
+        assert_eq!(receipt["text"], edit["text"]);
+        if edited_on_original {
+            assert_eq!(j.peek(&route, NOW).unwrap().unwrap().body, edit);
+            settle_head(&j, &route);
+        }
+        assert!(j.peek(&route, NOW).unwrap().is_none());
+        assert!(j.peek(&replacement, NOW).unwrap().is_none());
+        assert_eq!(j.post_author(&replacement, "50").unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn gateway_reconciles_only_verified_replies_after_restart_and_remap() {
+    use crate::config::Config;
+    use crate::discord::Discord;
+    use crate::gateway::Dispatch;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use tokio::sync::mpsc;
+
+    for text in ["visible", "withheld"] {
+        let (dir, j, original) = setup();
+        admit(&j, &original);
+        settle_head(&j, &original);
+        start(&j, &original, FIRST);
+        drop(j);
+        let j = Arc::new(Journal::open(&dir.path().join("state")).unwrap());
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+            bot_token = "fixture-credential"
+            owner_user_id = "41"
+            muse_skills_dir = "skills"
+            private_phrases = ["withheld"]
+            [guilds."10".channels]
+            "20" = "00000000-0000-0000-0000-000000000002"
+        "#,
+        )
+        .unwrap();
+        let config = Arc::new(Config::load(&path, None).unwrap());
+        let replacement = &config.routes["20"];
+        let discord = Arc::new(Discord::loopback(config.clone(), 1));
+        let ingest = |raw: Value| {
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(Dispatch {
+                bot_id: "40".into(),
+                kind: "MESSAGE_CREATE".into(),
+                data: raw,
+            })
+            .unwrap();
+            drop(tx);
+            crate::intake::run(config.clone(), discord.clone(), j.clone(), rx)
+        };
+        let raw = json!({
+            "guild_id":"10","channel_id":"20","id":"85","author":{"id":"40","bot":true},
+            "message_reference":{"guild_id":"10","channel_id":"20","message_id":"30"},
+            "type":19,"timestamp":"2099-01-01T00:00:00Z","content":text,
+            "nonce":URL_SAFE_NO_PAD.encode(Uuid::try_parse(FIRST).unwrap().as_bytes())
+        });
+        for (index, (field, value)) in [
+            ("guild_id", json!("11")),
+            ("channel_id", json!("21")),
+            ("author", json!({"id":"42","bot":true})),
+            ("author", json!({"id":"40","bot":false})),
+            ("referenced_message", json!({"id":"31","channel_id":"20"})),
+            (
+                "message_reference",
+                json!({"message_id":"30","channel_id":"21"}),
+            ),
+            (
+                "message_reference",
+                json!({"message_id":"31","channel_id":"20"}),
+            ),
+            ("message_snapshots", json!({})),
+            ("flags", json!("invalid")),
+            ("id", json!("29")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = raw.clone();
+            bad["id"] = (50 + index).to_string().into();
+            bad[field] = value;
+            ingest(bad).await.unwrap();
+            assert_eq!(
+                j.reserve_send(&original, "30", FIRST, "digest", crate::now_seconds())
+                    .unwrap(),
+                Some(json!({"state":"unknown"})),
+                "{field}"
+            );
+        }
+        // Accepted passive traffic keeps its current audience.
+        if text == "visible" {
+            assert!(j.peek(replacement, crate::now_seconds()).unwrap().is_some());
+        }
+        while let Some(head) = j.peek(replacement, crate::now_seconds()).unwrap() {
+            assert!(j.claim(replacement, head.id, crate::now_seconds()).unwrap());
+            j.accept(head.id, "accepted", crate::now_seconds()).unwrap();
+        }
+        ingest(raw.clone()).await.unwrap();
+        ingest(raw).await.unwrap();
+        let receipt = j
+            .reserve_send(&original, "30", FIRST, "digest", crate::now_seconds())
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["state"], "posted");
+        assert_eq!(receipt["message_id"], "85");
+        assert_eq!(receipt["reply_to"], "30");
+        if text == "visible" {
+            assert_eq!(receipt["text"], text);
+        } else {
+            assert_eq!(receipt["context_state"], "filtered");
+            assert!(receipt.get("text").is_none());
+        }
+        assert_eq!(j.post_author(replacement, "85").unwrap(), None);
+        assert!(j.peek(replacement, crate::now_seconds()).unwrap().is_none());
+        assert!(j.peek(&original, crate::now_seconds()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn late_nonce_corrects_passive_ownership_without_replaying_the_original_text() {
+    let (_dir, j, original) = setup();
+    let current = Route {
+        session_id: Uuid::from_u128(2),
+        ..original.clone()
+    };
+    admit(&j, &original);
+    settle_head(&j, &original);
+    start(&j, &original, FIRST);
+    let own = body(&current, "50", "posted", true);
+    j.record_post(&current, "passive", &own, None, NOW).unwrap();
+    let mut edit = body(&current, "50", "update", true);
+    edit["text"] = "edited".into();
+    j.record_change(&current, "edit", &edit, NOW + 1).unwrap();
+    j.record_post(&current, "verified", &own, Some(FIRST), NOW + 2)
+        .unwrap();
+    let receipt = j
+        .finish_send(&original, FIRST, &json!({"state":"unknown"}), NOW + 2)
+        .unwrap();
+    assert_eq!(receipt["text"], edit["text"]);
+    assert_eq!(
+        j.post_author(&original, "50").unwrap().as_deref(),
+        Some("40")
+    );
+    assert!(j.post_author(&current, "50").unwrap().is_none());
+    assert!(j.peek(&original, NOW + 2).unwrap().is_none());
+    assert!(j.peek(&current, NOW + 2).unwrap().is_none());
 }
 
 #[test]

@@ -6,6 +6,7 @@ pub mod journal;
 mod media;
 pub mod message;
 pub mod provider;
+mod uploads;
 mod vm_source;
 
 pub(crate) fn now_seconds() -> i64 {

@@ -1,9 +1,15 @@
+mod activity;
+
 use crate::{
     config::{Config, Route, SKILL_FILE},
-    discord::{DeliveryView, Discord},
+    discord::{
+        DeliveryView, Discord,
+        scratchpad::{eligible_trigger, participants},
+    },
     gateway::{self, Dispatch, GatewayControl},
     intake,
-    journal::{Delivery, Journal},
+    journal::{Delivery, Journal, scratchpad::Note},
+    message::ascii_json_len,
     now_seconds as unix_seconds,
 };
 use amused_sdk::{
@@ -12,6 +18,7 @@ use amused_sdk::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::try_join_all;
+use rand::Rng;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -29,6 +36,8 @@ use tokio::{
 
 const SKILL: &[u8] = include_bytes!("../skills/amused-discord/SKILL.md");
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
+const MAX_DELIVERIES: usize = 8;
+const MAX_PROACTIVE_CHECKS: usize = 8;
 
 struct ProviderSession {
     discord: Arc<Discord>,
@@ -72,10 +81,7 @@ fn catalog() -> ProviderDescription {
             ),
         ),
     ]);
-    let mut send = CommandSpec::new(
-        "Post one reply with text, one PNG or JPEG, or both. Look up an uncertain result with discord.read and reply_to.",
-    );
-    send.required = BTreeMap::from([
+    let draft = BTreeMap::from([
         ("channel_id".into(), channel.clone()),
         ("reply_to".into(), parent),
         (
@@ -83,6 +89,47 @@ fn catalog() -> ProviderDescription {
             ParamSpec::new("string", "Stable UUID for this logical reply."),
         ),
     ]);
+    let mut scratchpad = CommandSpec::new(
+        "Add, pin or resolve one local note after a confirmed reply to the cited live human message.",
+    );
+    scratchpad.required = draft.clone();
+    scratchpad.required.extend([
+        (
+            "note_id".into(),
+            ParamSpec::new("string", "Stable caller-chosen UUID for this note."),
+        ),
+        (
+            "action".into(),
+            ParamSpec::new("string", "One of add, pin or resolve."),
+        ),
+    ]);
+    scratchpad.optional = BTreeMap::from([
+        (
+            "kind".into(),
+            ParamSpec::new(
+                "string",
+                "Required for add. One of decision, open-question or note.",
+            ),
+        ),
+        (
+            "text".into(),
+            ParamSpec::new(
+                "string",
+                "Required for add. One line of up to 300 Unicode characters.",
+            ),
+        ),
+        (
+            "person_id".into(),
+            ParamSpec::new(
+                "string",
+                "For a personal add, the Discord ID of the source author. Omit for channel scope.",
+            ),
+        ),
+    ]);
+    let mut send = CommandSpec::new(
+        "Post one reply with text, one PNG or JPEG, or both. Look up an uncertain result with discord.read and reply_to.",
+    );
+    send.required = draft;
     send.optional = BTreeMap::from([
         ("text".into(), text.clone()),
         (
@@ -91,6 +138,20 @@ fn catalog() -> ProviderDescription {
                 "object",
                 "Image source with vm_path under workspace/amused-discord/outbox/<channel_id>/<reply_to>/.",
             ),
+        ),
+    ]);
+    let mut proactive = CommandSpec::new(
+        "Post one standalone text message using a live opportunity from this channel's side chat.",
+    );
+    proactive.required = BTreeMap::from([
+        ("channel_id".into(), channel.clone()),
+        (
+            "opportunity_id".into(),
+            ParamSpec::new("string", "UUID from the proactive_opportunity event."),
+        ),
+        (
+            "text".into(),
+            ParamSpec::new("string", "Message text, up to 2,000 characters."),
         ),
     ]);
     let mut edit =
@@ -105,6 +166,20 @@ fn catalog() -> ProviderDescription {
         ("channel_id".into(), channel.clone()),
         ("message_id".into(), message),
     ]);
+    let mut fetch = CommandSpec::new(
+        "Copy one attachment from a visible Discord message to the Muse VM. Omit attachment_id to fetch all uploads on that message and get individual results.",
+    );
+    fetch.required = BTreeMap::from([
+        ("channel_id".into(), channel.clone()),
+        (
+            "message_id".into(),
+            ParamSpec::new("string", "Discord message ID in this channel."),
+        ),
+    ]);
+    fetch.optional.insert(
+        "attachment_id".into(),
+        ParamSpec::new("string", "Discord attachment ID from the message."),
+    );
     let mut react = CommandSpec::new("Add one normal reaction as the bot to a visible message.");
     react.required = BTreeMap::from([
         ("channel_id".into(), channel),
@@ -124,9 +199,12 @@ fn catalog() -> ProviderDescription {
         &mut channels,
         &mut read,
         &mut react,
+        &mut scratchpad,
         &mut send,
+        &mut proactive,
         &mut edit,
         &mut delete,
+        &mut fetch,
     ] {
         spec.timeout_ms = Some(COMMAND_TIMEOUT_MS);
     }
@@ -135,9 +213,12 @@ fn catalog() -> ProviderDescription {
             ("discord.list_channels".into(), channels),
             ("discord.read".into(), read),
             ("discord.react".into(), react),
+            ("discord.scratchpad".into(), scratchpad),
             ("discord.send".into(), send),
+            ("discord.post_proactive".into(), proactive),
             ("discord.edit".into(), edit),
             ("discord.delete".into(), delete),
+            ("discord.fetch_attachment".into(), fetch),
         ]),
     }
 }
@@ -237,12 +318,60 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
         .context("AMuseD catalog notification failed")?;
     eprintln!("Discord skill installed. Command catalog submitted.");
     tokio::select! {
+        biased;
         result = conn.wait_closed() => result.context("AMuseD connection ended with an error"),
         result = bridge.deliver(&client) => result,
+        never = activity::watch(socket, &bridge.config, &bridge.discord, &client) => match never {},
     }
 }
 
 const HEADER: &str = "Discord event. Use the amused-discord skill.";
+
+fn attach_notes(body: &mut Value, notes: Vec<Note>) {
+    let Some(trigger_id) = body["message_id"]
+        .as_str()
+        .and_then(|id| id.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let people = participants(body);
+    let mut entries = Vec::new();
+    let mut bytes = ascii_json_len(body) + r#","scratchpad":[]"#.len();
+    for note in notes {
+        if !note
+            .source_message_id
+            .parse::<u64>()
+            .is_ok_and(|id| id < trigger_id)
+            || note
+                .person_id
+                .as_deref()
+                .is_some_and(|id| !people.contains(&id))
+        {
+            continue;
+        }
+        let mut entry = json!({
+            "note_id":note.note_id, "source_message_id":note.source_message_id,
+            "kind":note.kind, "text":note.text, "pinned":note.pinned,
+        });
+        if let Some(id) = note.person_id {
+            entry["person_id"] = id.into();
+        }
+        if let Some(expiry) = note.expires_at {
+            entry["expires_at"] = expiry.into();
+        }
+        let size = ascii_json_len(&entry) + usize::from(!entries.is_empty());
+        if bytes + size <= 60 * 1024 {
+            bytes += size;
+            entries.push(entry);
+            if entries.len() == 4 {
+                break;
+            }
+        }
+    }
+    if !entries.is_empty() {
+        body["scratchpad"] = Value::Array(entries);
+    }
+}
 
 fn image_delivery_failure(error: TransferError) -> Delivery {
     let refused = match error {
@@ -309,13 +438,16 @@ async fn send_envelope(
         .ok_or(Delivery::Unknown)
 }
 
-const COMMAND_NAMES: [&str; 6] = [
+const COMMAND_NAMES: [&str; 9] = [
     "discord.list_channels",
     "discord.read",
     "discord.react",
+    "discord.scratchpad",
     "discord.send",
+    "discord.post_proactive",
     "discord.edit",
     "discord.delete",
+    "discord.fetch_attachment",
 ];
 
 #[derive(Debug)]
@@ -372,7 +504,7 @@ struct Bridge {
     journal: Arc<Journal>,
 }
 
-fn catalog_ready(status: &Value) -> bool {
+pub(crate) fn catalog_ready(status: &Value) -> bool {
     let names = status["catalog"]["acknowledged"].as_array();
     status["registered"] == true
         && status["catalog"]["synchronized"] == true
@@ -385,14 +517,17 @@ fn catalog_ready(status: &Value) -> bool {
 
 impl Bridge {
     async fn deliver(&self, client: &Client) -> Result<()> {
-        let limit = Semaphore::new(8);
-        try_join_all(
+        // A slow history GET must leave delivery capacity available, even when
+        // all eight background checks are running.
+        let delivery_limit = Semaphore::new(MAX_DELIVERIES);
+        let deliveries = try_join_all(
             self.config
                 .routes
                 .values()
-                .map(|route| self.deliver_route(client, route, &limit)),
-        )
-        .await?;
+                .map(|route| self.deliver_route(client, route, &delivery_limit)),
+        );
+        let checks = self.check_routes(client, &delivery_limit);
+        tokio::try_join!(biased; deliveries, checks)?;
         Ok(())
     }
 
@@ -401,11 +536,8 @@ impl Bridge {
         let mut backoff = Duration::from_secs(1);
         let mut reconciled_head = None;
         loop {
-            let Some(item) = self
-                .journal
-                .peek(route, unix_seconds())
-                .context(JournalFailure)?
-            else {
+            let now = unix_seconds();
+            let Some(item) = self.journal.peek(route, now).context(JournalFailure)? else {
                 sleep(Duration::from_secs(1)).await;
                 continue;
             };
@@ -416,7 +548,14 @@ impl Bridge {
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
             let permit = limit.acquire().await?;
+            let mut notes = Vec::new();
             let view = if catalog_ready(&client.status_get().await?) {
+                if eligible_trigger(&item.body) {
+                    notes = self
+                        .discord
+                        .scratchpad_context(&self.journal, route, &item.body)
+                        .await;
+                }
                 let view = self.discord.delivery_view(route, &item).await;
                 if matches!(view, DeliveryView::Wait) || catalog_ready(&client.status_get().await?)
                 {
@@ -494,7 +633,6 @@ impl Bridge {
             {
                 body["reply_context"] = json!({"state":state});
             }
-            let text = format!("{HEADER}\n{}", serde_json::to_string(&body)?);
             if !self
                 .journal
                 .claim_item(route, &item, unix_seconds())
@@ -507,6 +645,15 @@ impl Bridge {
                 id: item.id,
                 settled: false,
             };
+            if !notes.is_empty() && eligible_trigger(&body) {
+                // Gateway redaction or a mutation may have retired a note while the
+                // primary envelope waited for its own preflight and catalog check.
+                match self.journal.confirm_notes(route, &notes, unix_seconds()) {
+                    Ok(current) => attach_notes(&mut body, current),
+                    Err(_) => eprintln!("Could not confirm notes for channel {}", route.channel_id),
+                }
+            }
+            let text = format!("{HEADER}\n{body}");
             match send_envelope(client, &session, &text, image).await {
                 Ok(message_id) => {
                     claim.accept(&message_id)?;
@@ -531,6 +678,110 @@ impl Bridge {
                 }
             }
         }
+    }
+
+    async fn check_routes(&self, client: &Client, deliveries: &Semaphore) -> Result<()> {
+        let mut schedules = Vec::new();
+        for route in self
+            .config
+            .routes
+            .values()
+            .filter(|r| self.config.proactive_enabled(&r.channel_id))
+        {
+            let due = self
+                .journal
+                .proactive_deadline(route, next_proactive_check(unix_seconds()))
+                .context(JournalFailure)?;
+            schedules.push((due, route));
+        }
+        if schedules.is_empty() {
+            return Ok(());
+        }
+        loop {
+            schedules.sort_unstable_by_key(|&(due, _)| due);
+            let now = unix_seconds();
+            if schedules[0].0 > now {
+                // Re-read wall time after suspend or clock correction.
+                sleep(Duration::from_secs((schedules[0].0 - now).min(60) as u64)).await;
+                continue;
+            }
+            // Check once per due batch. An unacknowledged catalog, a transient
+            // status failure or a full foreground queue leaves the deadline on disk.
+            let ready = matches!(
+                tokio::time::timeout(Duration::from_secs(5), client.status_get()).await,
+                Ok(Ok(status)) if catalog_ready(&status)
+            );
+            if !ready || deliveries.available_permits() == 0 {
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            // Oldest first, including across batches. At most eight checks can
+            // be in flight and none holds an ordinary delivery permit.
+            let due = schedules
+                .iter_mut()
+                .take(MAX_PROACTIVE_CHECKS)
+                .take_while(|(at, _)| *at <= now);
+            try_join_all(due.map(|(at, route)| self.check_route(client, route, at))).await?;
+        }
+    }
+
+    async fn check_route(&self, client: &Client, route: &Route, next_due: &mut i64) -> Result<()> {
+        let now = unix_seconds();
+        let (taken, next) = self
+            .journal
+            .take_proactive_tick(route, now, next_proactive_check(now))
+            .context(JournalFailure)?;
+        *next_due = next;
+        if taken {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let wake = self.wake_proactive(client, route, deadline);
+            match tokio::time::timeout_at(deadline, wake).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.is::<JournalFailure>() => return Err(err),
+                _ => eprintln!(
+                    "Unconfirmed proactive check in channel {}",
+                    route.channel_id
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    async fn wake_proactive(
+        &self,
+        client: &Client,
+        route: &Route,
+        deadline: Instant,
+    ) -> Result<()> {
+        let Some(cooldown) = self.config.proactive_cooldown_seconds(&route.channel_id) else {
+            return Ok(());
+        };
+        let Ok(latest) = self.discord.proactive_baseline(route, deadline).await else {
+            return Ok(());
+        };
+        if !catalog_ready(&client.status_get().await?) {
+            return Ok(());
+        }
+        let id = uuid::Builder::from_random_bytes(rand::random())
+            .into_uuid()
+            .to_string();
+        let now = unix_seconds();
+        // Recheck the ordinary queue in the same transaction that grants the offer.
+        if self
+            .journal
+            .offer_proactive(route, &id, latest.as_deref(), cooldown, now)
+            .context(JournalFailure)?
+        {
+            let body = json!({
+                "v": 1, "event": "proactive_opportunity", "guild_id": route.guild_id,
+                "channel_id": route.channel_id, "opportunity_id": id,
+                "expires_at_unix": now + crate::journal::PROACTIVE_TTL,
+            });
+            client
+                .send_chat_text(&route.session_id.to_string(), &format!("{HEADER}\n{body}"))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn broker(&self, socket: &Path) -> Result<()> {
@@ -566,6 +817,14 @@ impl Bridge {
         F: FnOnce(mpsc::Sender<Dispatch>, GatewayControl) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        let proactive: Vec<_> = self
+            .config
+            .routes
+            .values()
+            .filter(|route| self.config.proactive_enabled(&route.channel_id))
+            .collect();
+        self.journal
+            .reconcile_proactive_routes(&proactive, unix_seconds())?;
         let (tx, rx) = mpsc::channel(64);
         let (shutdown, stop) = tokio::sync::watch::channel(false);
         let previous = self.journal.last_live_ms()?;
@@ -620,6 +879,10 @@ impl Bridge {
     }
 }
 
+fn next_proactive_check(now: i64) -> i64 {
+    now + rand::thread_rng().gen_range(12 * 3600..=24 * 3600)
+}
+
 pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result<()> {
     crate::media::check_runtime().await?;
     let bridge = Bridge {
@@ -637,6 +900,20 @@ pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_waits_for_every_command_acknowledgement() {
+        let mut status = json!({"registered":true, "catalog":{"synchronized":true, "acknowledged":COMMAND_NAMES}});
+        assert!(catalog_ready(&status));
+        for missing in COMMAND_NAMES {
+            let names: Vec<_> = COMMAND_NAMES
+                .into_iter()
+                .filter(|&name| name != missing)
+                .collect();
+            status["catalog"]["acknowledged"] = json!(names);
+            assert!(!catalog_ready(&status), "{missing}");
+        }
+    }
 
     // Launched by tests/broker_acceptance.py with private WS, HTTP and Unix peers.
     #[tokio::test]

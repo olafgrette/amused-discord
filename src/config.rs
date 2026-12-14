@@ -9,7 +9,11 @@ use serde::Deserialize;
 use url::Url;
 use uuid::Uuid;
 
+mod private_links;
+use private_links::private_targets;
+
 pub const SKILL_FILE: &str = "amused-discord/SKILL.md";
+pub(crate) const DEFAULT_PROACTIVE_COOLDOWN_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -22,6 +26,7 @@ pub struct Config {
     pub routes: BTreeMap<String, Route>,
     pub owner_user_id: String,
     pub muse_skills_dir: String,
+    proactive_cooldowns: BTreeMap<String, i64>,
     bot_token: String,
     private_phrases: Vec<String>,
 }
@@ -49,6 +54,10 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 struct Guild {
     channels: BTreeMap<String, String>,
+    #[serde(default)]
+    proactive_channels: Vec<String>,
+    #[serde(default)]
+    proactive_cooldown_minutes: BTreeMap<String, u64>,
 }
 
 pub fn valid_id(s: &str) -> bool {
@@ -90,11 +99,33 @@ impl Config {
         );
 
         let mut routes = BTreeMap::new();
+        let mut proactive_cooldowns = BTreeMap::new();
         let mut sessions = BTreeSet::new();
         ensure!(!raw.guilds.is_empty(), "guilds must contain a route");
-        for (guild_id, guild) in raw.guilds {
+        for (guild_id, mut guild) in raw.guilds {
             ensure!(valid_id(&guild_id), "invalid guild ID");
             ensure!(!guild.channels.is_empty(), "guild has no channels");
+            for id in guild.proactive_channels {
+                ensure!(
+                    guild.channels.contains_key(&id),
+                    "proactive channel has no route in this guild"
+                );
+                let seconds = match guild.proactive_cooldown_minutes.remove(&id) {
+                    Some(minutes) => i64::try_from(minutes)
+                        .ok()
+                        .and_then(|minutes| minutes.checked_mul(60))
+                        .context("proactive cooldown exceeds the supported duration")?,
+                    None => DEFAULT_PROACTIVE_COOLDOWN_SECONDS,
+                };
+                ensure!(
+                    proactive_cooldowns.insert(id, seconds).is_none(),
+                    "duplicate proactive channel"
+                );
+            }
+            ensure!(
+                guild.proactive_cooldown_minutes.is_empty(),
+                "proactive cooldown requires an enabled channel in the same guild"
+            );
             for (channel_id, session) in guild.channels {
                 ensure!(valid_id(&channel_id), "invalid channel ID");
                 let session_id =
@@ -137,6 +168,7 @@ impl Config {
         );
         Ok(Self {
             routes,
+            proactive_cooldowns,
             owner_user_id: raw.owner_user_id,
             muse_skills_dir: raw.muse_skills_dir,
             bot_token,
@@ -146,6 +178,14 @@ impl Config {
 
     pub fn token(&self) -> &str {
         &self.bot_token
+    }
+
+    pub(crate) fn proactive_enabled(&self, channel_id: &str) -> bool {
+        self.proactive_cooldowns.contains_key(channel_id)
+    }
+
+    pub(crate) fn proactive_cooldown_seconds(&self, channel_id: &str) -> Option<i64> {
+        self.proactive_cooldowns.get(channel_id).copied()
     }
 
     pub fn sensitive(&self, s: &str) -> bool {
@@ -161,9 +201,17 @@ impl Config {
         }
         let mut admitted = String::with_capacity(s.len());
         let mut start = 0;
-        for range in signed_queries(s) {
-            admitted.push_str(&s[start..range.start]);
-            start = range.end;
+        let mut edits: Vec<_> = private_targets(s)
+            .map(|range| (range, "[private link]"))
+            .chain(signed_queries(s).map(|range| (range, "")))
+            .collect();
+        edits.sort_unstable_by_key(|(range, _)| range.start);
+        for (range, replacement) in edits {
+            if range.start >= start {
+                admitted.push_str(&s[start..range.start]);
+                admitted.push_str(replacement);
+            }
+            start = start.max(range.end);
         }
         admitted.push_str(&s[start..]);
         if start != 0 && self.sensitive(&admitted) {
@@ -173,7 +221,9 @@ impl Config {
     }
 
     pub fn outgoing_allowed(&self, s: &str) -> bool {
-        !self.sensitive(s) && signed_queries(s).next().is_none()
+        !self.sensitive(s)
+            && private_targets(s).next().is_none()
+            && signed_queries(s).next().is_none()
     }
 }
 
@@ -225,6 +275,15 @@ fn link_delimiter(c: char) -> bool {
     c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|')
 }
 
+fn http_scheme_start(before_colon: &str) -> Option<usize> {
+    ["https", "http"].into_iter().find_map(|scheme| {
+        let start = before_colon.len().checked_sub(scheme.len())?;
+        before_colon.as_bytes()[start..]
+            .eq_ignore_ascii_case(scheme.as_bytes())
+            .then_some(start)
+    })
+}
+
 // Match whole authorities. This also admits the bare hostnames Discord can
 // autolink, while excluding hostnames embedded in an unrelated URL's path.
 fn discord_links(text: &str) -> impl Iterator<Item = DiscordLink<'_>> {
@@ -240,12 +299,7 @@ fn discord_links(text: &str) -> impl Iterator<Item = DiscordLink<'_>> {
         }
         let prefix = &before[..before.len() - authority.len()];
         let (start, origin) = if let Some(scheme_prefix) = prefix.strip_suffix("://") {
-            let scheme = ["https", "http"].into_iter().find(|scheme| {
-                scheme_prefix.len() >= scheme.len()
-                    && scheme_prefix.as_bytes()[scheme_prefix.len() - scheme.len()..]
-                        .eq_ignore_ascii_case(scheme.as_bytes())
-            })?;
-            let start = scheme_prefix.len() - scheme.len();
+            let start = http_scheme_start(scheme_prefix)?;
             (start, Url::parse(&before[start..]).ok()?)
         } else {
             // A slash before a bare hostname must be a network-path reference.
@@ -282,17 +336,18 @@ fn discord_links(text: &str) -> impl Iterator<Item = DiscordLink<'_>> {
 
 // Recognize an adjacent [label](URL) only when its first closing bracket
 // immediately introduces the destination. Filenames can contain brackets.
+fn after_link_label(text: &str) -> Option<&str> {
+    let label = text.strip_prefix('[')?;
+    label[label.find(['[', ']'])?..].strip_prefix("](")
+}
+
 fn starts_web_link(text: &str) -> bool {
-    let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+    let Some((scheme, _)) = after_link_label(text).and_then(|s| s.split_once("//")) else {
         return false;
     };
-    let Some((scheme, _)) = rest.strip_prefix('(').and_then(|s| s.split_once("//")) else {
-        return false;
-    };
-    !label.contains('[')
-        && (scheme.is_empty()
-            || scheme.eq_ignore_ascii_case("https:")
-            || scheme.eq_ignore_ascii_case("http:"))
+    scheme.is_empty()
+        || scheme.eq_ignore_ascii_case("https:")
+        || scheme.eq_ignore_ascii_case("http:")
 }
 
 fn webhook_host(host: &str) -> bool {
@@ -431,6 +486,74 @@ muse_skills_dir = "workspace/custom-skills"
             fs::write(dir.path().join("discord-bot-token"), value)?;
         }
         Config::load(&config, Some(dir.path()))
+    }
+
+    #[test]
+    fn proactive_channels_require_an_explicit_route_in_the_same_guild() {
+        assert!(!load(BASE, Some(TOKEN)).unwrap().proactive_enabled("8100"));
+        let configure = |ids: &str| {
+            let source = BASE.replace(
+                "[guilds.\"8000\".channels]",
+                &format!(
+                    "[guilds.\"8000\"]\nproactive_channels = [{ids}]\n[guilds.\"8000\".channels]"
+                ),
+            );
+            load(
+                &format!(
+                    "{source}\n[guilds.\"9000\".channels]\n\"9100\" = \"603975d7-ae79-4320-b154-5af11414b123\""
+                ),
+                Some(TOKEN),
+            )
+        };
+        let selected = configure("\"8100\"").unwrap();
+        assert!(selected.proactive_enabled("8100"));
+        assert!(!selected.proactive_enabled("8101"));
+        assert!(!configure("").unwrap().proactive_enabled("8100"));
+        for invalid in ["\"9100\"", "\"8100\", \"8100\"", "\"08100\"", "8100"] {
+            assert!(configure(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn proactive_cooldowns_apply_only_to_enabled_channels_in_their_guild() {
+        let configure = |overrides: &str| {
+            let source = BASE.replace(
+                "[guilds.\"8000\".channels]",
+                &format!(
+                    "[guilds.\"8000\"]\nproactive_channels = [\"8100\", \"8101\"]\n\
+                     proactive_cooldown_minutes = {{ {overrides} }}\n[guilds.\"8000\".channels]"
+                ),
+            );
+            load(
+                &format!(
+                    "{source}\n[guilds.\"9000\".channels]\n\"9100\" = \"603975d7-ae79-4320-b154-5af11414b123\""
+                ),
+                Some(TOKEN),
+            )
+        };
+        let config = configure("\"8100\" = 90").unwrap();
+        assert_eq!(config.proactive_cooldown_seconds("8100"), Some(90 * 60));
+        assert_eq!(config.proactive_cooldown_seconds("8101"), Some(24 * 3600));
+        assert_eq!(config.proactive_cooldown_seconds("9100"), None);
+        let config = configure("\"8100\" = 0, \"8101\" = 43200").unwrap();
+        assert_eq!(config.proactive_cooldown_seconds("8100"), Some(0));
+        assert_eq!(config.proactive_cooldown_seconds("8101"), Some(30 * 86400));
+        for invalid in [
+            "\"9100\" = 60",
+            "\"8199\" = 60",
+            "\"8100\" = -1",
+            "\"8100\" = 0.5",
+            "\"8100\" = \"60\"",
+            "\"8100\" = 9223372036854775807",
+            "\"8100\" = 60, \"8100\" = 120",
+        ] {
+            assert!(configure(invalid).is_err(), "{invalid}");
+        }
+        let disabled = BASE.replace(
+            "[guilds.\"8000\".channels]",
+            "[guilds.\"8000\"]\nproactive_cooldown_minutes = { \"8100\" = 60 }\n[guilds.\"8000\".channels]",
+        );
+        assert!(load(&disabled, Some(TOKEN)).is_err());
     }
 
     #[test]
@@ -601,13 +724,20 @@ muse_skills_dir = "workspace/custom-skills"
             "https://discord.com/api/webhooks/example/token",
             "https://discord.com/channels/8100/8200",
             "https://discord.com.evil.test/api/webhooks/8100/test-token",
-            "https://discord.com@elsewhere.test/api/webhooks/8100/test-token",
             "https://elsewhere.test/discord.com/api/webhooks/8100/test-token",
         ] {
             assert!(!config.sensitive(plain));
             assert_eq!(config.inbound_text(plain).as_deref(), Some(plain));
             assert!(config.outgoing_allowed(plain));
         }
+        let userinfo = "https://discord.com@elsewhere.test/api/webhooks/8100/test-token";
+        assert!(discord_links(userinfo).next().is_none());
+        assert!(!config.sensitive(userinfo));
+        assert_eq!(
+            config.inbound_text(userinfo).as_deref(),
+            Some("[private link]")
+        );
+        assert!(!config.outgoing_allowed(userinfo));
     }
 
     #[test]
@@ -671,7 +801,6 @@ muse_skills_dir = "workspace/custom-skills"
         );
         for plain in [
             "https://cdn.discordapp.com.evil.test/attachments/8/9/pic?hm=ab",
-            "https://cdn.discordapp.com@elsewhere.test/attachments/8/9/pic?hm=ab",
             "https://cdn.discordapp.com/icons/8/pic?hm=ab",
             "https://MEDIA.discordapp.net/attachments/8/9/pic?w=100&h=100",
             "https://cdn.discordapp.com/attachments/8/9/pic#anchor?hm=ab",
@@ -680,5 +809,401 @@ muse_skills_dir = "workspace/custom-skills"
             assert!(config.outgoing_allowed(plain));
         }
         assert_eq!(config.inbound_text(&format!("{first}?hm={TOKEN}")), None);
+        let userinfo = "https://cdn.discordapp.com@elsewhere.test/attachments/8/9/pic?hm=ab";
+        assert!(discord_links(userinfo).next().is_none());
+        assert_eq!(signed_queries(userinfo).next(), None);
+        assert_eq!(
+            config.inbound_text(userinfo).as_deref(),
+            Some("[private link]")
+        );
+        assert!(!config.outgoing_allowed(userinfo));
+    }
+
+    #[test]
+    fn redact_whole_private_targets_and_reject_outbound_echoes() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        let article =
+            "https://news.example/private/auth/2026?utm_source=discord&topic=tokens#latest";
+        for target in [
+            "http://127.2.3.4/draft",
+            "http://2130706433",
+            "http://[::1]",
+            "http://192.168.4.2:1234/draft",
+            "http://172.31.0.3/draft",
+            "http://169.254.169.254/info",
+            "http://[fe80::2]/draft",
+            "http://[fe80::2%25eth0]/draft",
+            "http://[fd00::3]/draft",
+            "http://[::ffff:10.0.0.1]/draft",
+            "HTTP://LOCALHOST.:8080/x",
+            "https://build/draft",
+            "https://build.local/draft",
+            "https://a.b.internal/draft",
+            "https://wiki.home.arpa/draft",
+            "https://only-user@public.example/path",
+            "https://user:pass@public.example/path",
+            "https://files.example/doc?X-Amz-Credential=example",
+            "https://files.example/doc?x-goog-signature=example",
+            "https://files.example/doc?sv=1&sig=example",
+            "https://files.example/doc?Key-Pair-Id=example&Signature=example",
+            "https://files.example/doc?%61pi_key=example",
+            "https://files.example/doc?topic=public#access_token=example",
+            "https://files.example/#/route?ID_TOKEN=example",
+            "https://files.example/doc#?accessToken=example",
+            "https://cdn.discordapp.com/attachments/8/9/pic?ex=1&token=example",
+        ] {
+            for (prefix, suffix) in [
+                ("See ", format!(". Read {article}")),
+                ("[draft](", format!(")[read more]({article})")),
+                ("<", format!("><{article}>")),
+            ] {
+                let text = format!("{prefix}{target}{suffix}");
+                assert_eq!(
+                    config.inbound_text(&text),
+                    Some(format!("{prefix}[private link]{suffix}"))
+                );
+                assert!(!config.outgoing_allowed(&text));
+            }
+        }
+        let plain = format!(
+            "[read]({article}) · <http://172.32.0.1> · https://local.example/?topic=token#signature"
+        );
+        assert_eq!(config.inbound_text(&plain).as_deref(), Some(plain.as_str()));
+        assert!(config.outgoing_allowed(&plain));
+        for target in [
+            "[draft](https://files.example/doc(a|b)?token=value!)",
+            r"[draft](https://files.example/doc\)?token=value.)",
+            r"[draft](https://files.example/doc?access\_token=value)",
+            "[draft](<https://files.example/doc(a|b)?token=value!>)",
+        ] {
+            let expected = if target.contains('<') {
+                "[draft](<[private link]>)"
+            } else {
+                "[draft]([private link])"
+            };
+            assert_eq!(config.inbound_text(target).as_deref(), Some(expected));
+            assert!(!config.outgoing_allowed(target));
+        }
+        assert_eq!(
+            config.inbound_text(&format!("See https://localhost/{TOKEN}")),
+            None
+        );
+        assert_eq!(
+            config.inbound_text("private phrase https://localhost/draft"),
+            None
+        );
+    }
+
+    fn assert_private_link(config: &Config, target: &str) {
+        let public = "https://news.example/article?utm_campaign=release#signature";
+        for (text, expected) in [
+            (
+                format!("Read {target}. Also {public}"),
+                format!("Read [private link]. Also {public}"),
+            ),
+            (
+                format!("[draft]({target})[news]({public})"),
+                format!("[draft]([private link])[news]({public})"),
+            ),
+            (
+                format!("[news]({public})[draft]({target})"),
+                format!("[news]({public})[draft]([private link])"),
+            ),
+            (
+                format!("<{public}><{target}>"),
+                format!("<{public}><[private link]>"),
+            ),
+            (
+                format!("{public}[other source]({target})"),
+                format!("{public}[other source]([private link])"),
+            ),
+        ] {
+            assert_eq!(
+                config.inbound_text(&text).as_deref(),
+                Some(expected.as_str()),
+                "{target}"
+            );
+            assert!(!config.outgoing_allowed(&text), "{target}");
+        }
+    }
+
+    #[test]
+    fn compound_credentials_are_private() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for fields in [
+            "?secret_key=",
+            "?secretkey=test",
+            "?SECRET_KEY=test",
+            "?Secret-Key=test",
+            "?access_key=test",
+            "?private_key=test",
+            "?session_key=test",
+            "?x-api-key=test",
+            "?credentials=test",
+            "?passwd=test",
+            "?pwd=test",
+            "?bearer=test",
+            "?secret%5Fkey=test",
+            "?secret_token=test",
+            "?signing_key=test",
+            "?encryption_key=test",
+            "?master_password=test",
+            "?app_secret=test",
+            "?webhook_secret=test",
+            "?csrf_token=test",
+            "?user_password=test",
+            "?database_password=test",
+            "?consumer_secret=test",
+            "?application_secret=test",
+            "?auth_password=test",
+            "?login_token=test",
+            "?otp_token=test",
+            "?totp_secret=test",
+            "?csrf_key=test",
+            "?oauth-csrf-token=test",
+            "?x-app-secret=test",
+            "?my-secret-token=test",
+            "?my_app_secret=test",
+            "?apple_secret=test",
+            "?tenant%5Fuser%2Dpasswd=test",
+            "#tenant%2Elogin%5Ftoken=test",
+            "?primaryDatabasePassword=test",
+            "?tenantCSRFToken=test",
+            "?tenant_key_pair_id=test",
+            "?tenant_loginToken=test",
+            "?tenant_scope_secrettoken=test",
+            "#Signing%2DKey=test",
+            "#X%2DAPI%2DKey=test",
+            "?aws_secret_access_key=test",
+            "?service-api-key=test",
+            "?oauthAccessToken=test",
+            "?token",
+            "?key=test",
+            "?article=1;token=test",
+            "#/route?topic=news;secret_key=test",
+        ] {
+            assert_private_link(&config, &format!("https://files.example/doc{fields}"));
+        }
+        for public in [
+            "https://news.example/secret_key/bearer?sort_key=title&topic=access_token#signature",
+            "https://news.example/article?code=204",
+            "https://news.example/article#code=204",
+            "https://news.example/article?state=current",
+            "https://news.example/article#secret_key",
+            "https://news.example/article?keyword=passwd&monkey=secret&public_key=keyboard",
+            "https://news.example/article?page_token=next&token_count=10",
+            "https://news.example/article?public_key=visible&sort_key=date&page_cursor=abc",
+            "https://news.example/article?topic=credentials%3Dtest",
+            "https://news.example/article?monkey=capuchin&publication=weekly&apple=fruit",
+            "https://news.example/article?app_page_token=next&secret_count=3&token_count=10",
+            "https://news.example/article?my_public_key=visible&my_sort_key=date&my_page_cursor=next",
+            "https://news.example/article?notsecret=topic&mysecret_token=topic&secretary=title",
+            "https://news.example/article?q=new%3Btoken%3Dtest",
+            "https://news.example/article#topic=guide?secret_key=test",
+        ] {
+            assert_eq!(config.inbound_text(public).as_deref(), Some(public));
+            assert!(config.outgoing_allowed(public));
+        }
+    }
+
+    #[test]
+    fn oauth_code_needs_a_companion_field() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for fields in [
+            "?co%64e=test&state=test",
+            "?iss=test&code=test",
+            "#code=test&iss=test",
+            "#/callback?state=test&code=test",
+            "?state=test;code=test",
+        ] {
+            assert_private_link(&config, &format!("https://files.example/callback{fields}"));
+        }
+    }
+
+    #[test]
+    fn redirect_values_must_be_whole_explicit_urls() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for query in [
+            "next=https://127.0.0.1/admin",
+            "return_to=https://user:pass@internal.corp/app",
+            "next=https%3A%2F%2F192.168.1.3%2Fadmin",
+            "to=https%3A%2F%2Ftest%3Apass%40public.example%2Fdoc",
+            "to=https%3A%2F%2Ffiles.example%2Fdoc%3Fsigning_key%3Dtest",
+        ] {
+            assert_private_link(&config, &format!("https://public.example/redirect?{query}"));
+        }
+        for query in [
+            "to=https://news.example/article",
+            "to=https%3A%2F%2Fnews.example%2Farticle%3Ftopic%3Dtoken",
+            "note=see%20https://localhost/admin",
+            "example=/guide/https://localhost/admin",
+            "topic=credential%3Dtest",
+        ] {
+            let public = format!("https://public.example/redirect?{query}");
+            assert_eq!(
+                config.inbound_text(&public).as_deref(),
+                Some(public.as_str())
+            );
+            assert!(config.outgoing_allowed(&public));
+        }
+    }
+
+    #[test]
+    fn private_links_keep_underscore_emphasis_and_literal_underscores() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for target in [
+            "http://127.0.0.1",
+            "http://192.168.1.1",
+            "http://[::1]",
+            "http://wiki.local",
+            "http://build.internal",
+            "http://dev_build.local/a_b_",
+            "https://files.example/download?access_token=test_value_",
+        ] {
+            for mark in ["_", "__"] {
+                let text = format!("See {mark}{target}{mark}. More here.");
+                assert_eq!(
+                    config.inbound_text(&text),
+                    Some(format!("See {mark}[private link]{mark}. More here.")),
+                    "{text}"
+                );
+                assert!(!config.outgoing_allowed(&text), "{text}");
+            }
+        }
+        for text in [
+            "Use _a_b_ or __snake_case__ in a sentence.",
+            "https://wiki.local_/public_path?q=some_value_",
+            "_https://dev_build.example/a_b?query_key=public_value__",
+            "prefix_localhost/admin_suffix",
+        ] {
+            assert_eq!(config.inbound_text(text).as_deref(), Some(text));
+            assert!(config.outgoing_allowed(text));
+        }
+        assert_eq!(
+            config
+                .inbound_text("http://dev_build.local/a_b_")
+                .as_deref(),
+            Some("[private link]")
+        );
+    }
+
+    #[test]
+    fn private_links_keep_whitespace_in_padded_markdown() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for (prefix, suffix) in [
+            ("[draft]( ", " )"),
+            ("[draft]( <", "> )"),
+            ("[draft](\t", ")"),
+        ] {
+            let text = format!(
+                r"{prefix}https://files.example/doc?access\_token=test!{suffix}[more](https://news.example/a_b)"
+            );
+            let expected =
+                format!("{prefix}[private link]{suffix}[more](https://news.example/a_b)");
+            assert_eq!(
+                config.inbound_text(&text).as_deref(),
+                Some(expected.as_str()),
+                "{text}"
+            );
+            assert!(!config.outgoing_allowed(&text), "{text}");
+        }
+        let public = r"[article]( <https://news.example/snake_case?topic\_id=public_value> )";
+        assert_eq!(config.inbound_text(public).as_deref(), Some(public));
+        assert!(config.outgoing_allowed(public));
+    }
+
+    #[test]
+    fn private_links_preserve_nested_emphasis_in_either_order() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for (open, target, close) in [
+            ("__*", "http://127.0.0.1", "*__"),
+            ("__**", "http://wiki.local", "**__"),
+            ("__*", "https://127.0.0.1/admin", "*__"),
+            ("**_", "https://wiki.local/path_", "_**"),
+            ("_~~**", "http://127.0.0.1", "**~~_"),
+        ] {
+            let text = format!("See {open}{target}{close}.");
+            assert_eq!(
+                config.inbound_text(&text),
+                Some(format!("See {open}[private link]{close}.")),
+                "{text}"
+            );
+            assert!(!config.outgoing_allowed(&text), "{text}");
+        }
+        let public = "__**https://news.example/my_story_**__ and **_ordinary_words_**";
+        assert_eq!(config.inbound_text(public).as_deref(), Some(public));
+        assert!(config.outgoing_allowed(public));
+    }
+
+    #[test]
+    fn slack_incoming_webhook_targets_are_private() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for host in ["hooks.slack.com", "hooks.slack-gov.com"] {
+            assert_private_link(&config, &format!("https://{host}/services/T000/B000/test"));
+        }
+        for public in [
+            "https://hooks.slack.com/services/T000/B000",
+            "https://hooks.slack.com/articles/T000/B000/test",
+            "https://hooks.slack.com/services/about/webhooks/guide",
+            "https://community.slack.com/services/T000/B000/test",
+            "https://hooks.slack.com.other.example/services/T000/B000/test",
+            "https://news.example/hooks.slack.com/services/T000/B000/test",
+        ] {
+            assert_eq!(config.inbound_text(public).as_deref(), Some(public));
+            assert!(config.outgoing_allowed(public));
+        }
+    }
+
+    #[test]
+    fn private_network_links_require_a_recognizable_authority() {
+        let config = load(BASE, Some(TOKEN)).unwrap();
+        for target in [
+            "//127.0.0.1/admin",
+            "//build/private",
+            "//user@public.example/f",
+            "127.0.0.1/admin",
+            "10.0.0.1/health",
+            "http://10.0.0.0/8",
+            "//10.0.0.1/admin",
+            "//wiki.internal",
+            "localhost/admin",
+            "localhost:3000/health",
+            "wiki.internal/notes",
+            "build.local:8080",
+            "[::1]/admin",
+            "ftp://127.0.0.1/a",
+            "ftp://user:pass@files.example/a",
+            "ws://127.0.0.1/a",
+            "WSS://server.lan/a",
+            "sftp://192.168.0.1/dir",
+            "http://[fec0::1]/a",
+            "http://[::ffff:0:127.0.0.1]/a",
+        ] {
+            assert_private_link(&config, target);
+        }
+        for public in [
+            "Allow 10.0.0.0/8 and 192.168.0.0/16 in the firewall.",
+            "I'd rate it 10.5/10",
+            "p = 0.3/0.7",
+            "Score 127.5/200",
+            "x = a //2",
+            "foo(); //TODO fix",
+            "Read notes/drafts here or use /var/localhost/admin and ./127.0.0.1/file.",
+            "The date is 2026/12/13 and the code is 200/OK.",
+            "https://news.example/manual/127.0.0.1/admin?q=localhost/path",
+            "https://news.example/manual/(localhost/admin)/ftp://127.0.0.1",
+            "//news.example/archive/localhost/admin",
+            "news.example/guide/(localhost/admin)",
+            "ftp://public.example/path",
+            "ws://8.8.8.8/ws",
+            "http://[::ffff:0:8.8.8.8]/a",
+            "https://localhost.news.example/path",
+            "email@localhost/admin",
+            "How to use localhost.",
+            "yes:123",
+        ] {
+            assert_eq!(config.inbound_text(public).as_deref(), Some(public));
+            assert!(config.outgoing_allowed(public));
+        }
     }
 }

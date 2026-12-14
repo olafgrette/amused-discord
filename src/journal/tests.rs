@@ -61,13 +61,13 @@ fn route(channel: &str, session: u128) -> Route {
     }
 }
 
-fn setup() -> (TempDir, Journal, Route) {
+pub(super) fn setup() -> (TempDir, Journal, Route) {
     let root = tempfile::tempdir().unwrap();
     let journal = Journal::open(&root.path().join("state")).unwrap();
     (root, journal, route("8100", 1))
 }
 
-fn envelope(route: &Route, event: &str, message: &str) -> Value {
+pub(super) fn envelope(route: &Route, event: &str, message: &str) -> Value {
     let mut body = json!({
         "v": 1, "event": event, "guild_id": route.guild_id, "channel_id": route.channel_id,
         "message_id": message, "is_owner_message": false, "author_id": "8301"

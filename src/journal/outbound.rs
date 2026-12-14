@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 2, "unknown Discord journal schema");
+    ensure!(version <= 4, "unknown Discord journal schema");
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS reply_targets (
             envelope_id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE,
@@ -59,7 +59,11 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             "ALTER TABLE outbound_entries ADD COLUMN attachment_sha256 BLOB
              CHECK (attachment_sha256 IS NULL OR length(attachment_sha256)=32);",
         )?;
-        tx.pragma_update(None, "user_version", 2)?;
+    }
+    proactive::initialize(&tx)?;
+    scratchpad::initialize(&tx)?;
+    if version < 4 {
+        tx.pragma_update(None, "user_version", 4)?;
     }
     tx.commit()?;
     Ok(())
@@ -89,7 +93,7 @@ fn migrate_posts(tx: &Transaction<'_>) -> Result<()> {
             None => json!({"context_state":"unavailable"}),
         };
         let Some((mut result, changed)) =
-            observed_projection(tx, &route, &message, &author, &original)?
+            observed_projection(tx, &route, &route, &message, &author, &original)?
         else {
             continue;
         };
@@ -118,13 +122,18 @@ pub(super) fn prune(tx: &Transaction<'_>, cutoff: i64) -> Result<()> {
     Ok(())
 }
 
-struct Target {
-    id: i64,
+pub(super) struct Target {
+    pub(super) id: i64,
     revision: [u8; 32],
-    state: &'static str,
+    pub(super) state: &'static str,
 }
 
-fn target(tx: &Transaction<'_>, route: &Route, message: &str, now: i64) -> Result<Option<Target>> {
+pub(super) fn target(
+    tx: &Connection,
+    route: &Route,
+    message: &str,
+    now: i64,
+) -> Result<Option<Target>> {
     // The admission points at one exact create on one Muse destination. Any
     // later accepted observation of this Discord ID can invalidate that create.
     let row = tx
@@ -169,12 +178,12 @@ fn target(tx: &Transaction<'_>, route: &Route, message: &str, now: i64) -> Resul
 }
 
 impl Target {
-    fn matches(&self, revision: &str) -> bool {
+    pub(super) fn matches(&self, revision: &str) -> bool {
         self.state == "active" && self.revision == Sha256::digest(revision.as_bytes())[..]
     }
 }
 
-fn checked_id(send_id: &str) -> Result<()> {
+pub(super) fn checked_id(send_id: &str) -> Result<()> {
     ensure!(
         Uuid::try_parse(send_id).is_ok_and(|v| v.to_string() == send_id),
         "invalid journal send ID"
@@ -251,6 +260,37 @@ fn send_result(tx: &Transaction<'_>, route: &Route, send_id: &str) -> Result<Val
     Ok(send_receipt(serde_json::from_str(&raw)?))
 }
 
+// A NULL parent identifies a standalone attempt. Both kinds share one UUID
+// namespace and recover the same current receipt on an identical replay.
+pub(super) fn prior_send(
+    tx: &Transaction<'_>,
+    route: &Route,
+    parent: Option<&str>,
+    send_id: &str,
+    digest: &[u8],
+) -> Result<Option<Value>> {
+    let same = tx
+        .query_row(
+            "SELECT guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent IS ?4 AND digest=?6
+         FROM outbound_entries WHERE send_id=?5",
+            params![
+                route.guild_id,
+                route.channel_id,
+                route.session_id.to_string(),
+                parent,
+                send_id,
+                digest
+            ],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?;
+    match same {
+        None => Ok(None),
+        Some(true) => Ok(Some(send_result(tx, route, send_id)?)),
+        Some(false) => Ok(Some(json!({"state":"refused","reason":"invalid"}))),
+    }
+}
+
 impl Journal {
     pub fn target_state(&self, route: &Route, parent: &str, now: i64) -> Result<&'static str> {
         self.transaction(now, |tx| {
@@ -296,23 +336,19 @@ impl Journal {
         ensure!(valid_id(parent), "invalid send parent");
         let digest = Sha256::digest(digest.as_bytes());
         self.transaction(now, |tx| {
-            let session = route.session_id.to_string();
-            if tx.execute(
-                "INSERT INTO outbound_entries (guild_id,channel_id,session_id,parent,send_id,digest,state,result)
-                 VALUES (?1,?2,?3,?4,?5,?6,'pending','{\"state\":\"pending\"}') ON CONFLICT(send_id) DO NOTHING",
-                params![route.guild_id, route.channel_id, session, parent, send_id, &digest[..]],
-            )? == 1 {
-                return Ok(None);
+            if let Some(prior) = prior_send(tx, route, Some(parent), send_id, &digest)? {
+                return Ok(Some(prior));
             }
-            let same: bool = tx.query_row(
-                "SELECT guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent=?4 AND digest=?6
-                 FROM outbound_entries WHERE send_id=?5",
-                params![route.guild_id,route.channel_id,session,parent,send_id,&digest[..]], |r|r.get(0),
-            )?;
-            if !same {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM proactive_offers WHERE id=?1)",
+                [send_id], |r| r.get::<_, bool>(0))? {
                 return Ok(Some(json!({"state":"refused","reason":"invalid"})));
             }
-            Ok(Some(send_result(tx, route, send_id)?))
+            tx.execute(
+                "INSERT INTO outbound_entries (guild_id,channel_id,session_id,parent,send_id,digest,state,result)
+                 VALUES (?1,?2,?3,?4,?5,?6,'pending','{\"state\":\"pending\"}')",
+                params![route.guild_id, route.channel_id, route.session_id.to_string(), parent, send_id, &digest[..]],
+            )?;
+            Ok(None)
         })
     }
 
@@ -358,7 +394,7 @@ impl Journal {
     // so a restart distinguishes backoff from a lost POST response.
     pub fn post_rejected(&self, route: &Route, send_id: &str, now: i64) -> Result<bool> {
         self.transaction(now, |tx| {
-            Ok(tx.execute(
+            let rejected = tx.execute(
                 "UPDATE outbound_entries SET post_started=0 WHERE guild_id=?1 AND channel_id=?2
                  AND session_id=?3 AND send_id=?4 AND state='pending' AND post_started=1",
                 params![
@@ -367,7 +403,11 @@ impl Journal {
                     route.session_id.to_string(),
                     send_id
                 ],
-            )? == 1)
+            )? == 1;
+            if rejected {
+                proactive::release_dispatch(tx, send_id)?;
+            }
+            Ok(rejected)
         })
     }
 
@@ -414,12 +454,15 @@ impl Journal {
             }
         }
         self.transaction(now, |tx| {
-            tx.execute(
+            let settled = tx.execute(
                 "UPDATE outbound_entries SET state=?5,result=?6,settled_at=?7
                  WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND send_id=?4 AND state='pending'",
                 params![route.guild_id, route.channel_id, route.session_id.to_string(), send_id, state,
                     result.to_string(), (state == "refused").then_some(now)],
             )?;
+            if settled == 1 && state == "refused" {
+                proactive::release_dispatch(tx, send_id)?;
+            }
             send_result(tx, route, send_id)
         })
     }
@@ -580,6 +623,7 @@ pub(super) fn withhold_post(
 fn observed_projection(
     tx: &Transaction<'_>,
     route: &Route,
+    observed_route: &Route,
     message: &str,
     author: &str,
     body: &Value,
@@ -603,14 +647,20 @@ fn observed_projection(
         )
         .optional()?;
     let parent = body["reply_to"].as_str();
+    let deleted = unseen_delete(tx, route, message)?
+        || (route != observed_route && unseen_delete(tx, observed_route, message)?);
     let observed = if let Some((session, known_author, event, hidden, raw, body_bearing)) = latest {
-        if session != route.session_id.to_string()
+        // A verified nonce can identify the owner after a change was already
+        // observed on the replacement route. The create cannot undo that change.
+        if (session != route.session_id.to_string()
+            && (session != observed_route.session_id.to_string()
+                || !matches!(event.as_str(), "update" | "delete")))
             || known_author.as_deref().is_some_and(|id| id != author)
             || event == "create"
         {
             return Ok(None);
         }
-        if event == "delete" || unseen_delete(tx, route, message)? {
+        if event == "delete" || deleted {
             json!({"event":"delete"})
         } else if let Some(state) = hidden {
             json!({"context_state":state})
@@ -625,7 +675,7 @@ fn observed_projection(
         } else {
             json!({"context_state":"unavailable"})
         }
-    } else if unseen_delete(tx, route, message)? {
+    } else if deleted {
         json!({"event":"delete"})
     } else {
         return Ok(Some((projection(route, message, parent, body)?, false)));
@@ -723,22 +773,48 @@ fn enqueue_late_receipt(
     bound_backlog(tx, route, now)
 }
 
-// A nonce may arrive on the second observation. Correlation is independent
-// of echo deduplication, and only a dispatched reservation can match.
-fn link_attempt(
+struct DispatchedAttempt {
+    position: i64,
+    route: Route,
+    echo: bool,
+}
+
+// Resolve the Discord binding before assigning ownership or queuing any echo.
+// An unresolved dispatch can outlive both its Muse route and its proactive offer.
+fn dispatched_attempt(
     tx: &Transaction<'_>,
     route: &Route,
-    parent: &str,
+    parent: Option<&str>,
     send_id: &str,
-    position: i64,
-    now: i64,
-) -> Result<()> {
+) -> Result<Option<DispatchedAttempt>> {
+    let row = tx.query_row(
+        "SELECT a.position,a.session_id,
+            (a.parent IS NOT NULL OR EXISTS(SELECT 1 FROM proactive_offers o WHERE o.id=a.send_id AND o.state='spent'))
+         FROM outbound_entries a WHERE a.guild_id=?1 AND a.channel_id=?2 AND a.parent IS ?3 AND a.send_id=?4
+         AND a.state IN ('pending','unknown') AND a.post_started=1 AND a.receipt_position IS NULL",
+        params![route.guild_id, route.channel_id, parent, send_id],
+        |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()?;
+    row.map(|(position, session, enabled)| {
+        let session_id = Uuid::try_parse(&session)?;
+        Ok(DispatchedAttempt {
+            position,
+            route: Route {
+                session_id,
+                ..route.clone()
+            },
+            echo: enabled && session_id == route.session_id,
+        })
+    })
+    .transpose()
+}
+
+// Either transport can supply a nonce for a previously observed receipt.
+fn link_attempt(tx: &Transaction<'_>, attempt: i64, position: i64, now: i64) -> Result<bool> {
     let linked = tx.execute(
-        "UPDATE outbound_entries SET state='posted',result='{\"state\":\"posted\"}',receipt_position=?6,settled_at=?7
-         WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent=?4 AND send_id=?5
-         AND state IN ('pending','unknown') AND post_started=1 AND receipt_position IS NULL
-         AND NOT EXISTS (SELECT 1 FROM outbound_entries WHERE receipt_position=?6)",
-        params![route.guild_id, route.channel_id, route.session_id.to_string(), parent, send_id, position, now],
+        "UPDATE outbound_entries SET state='posted',result='{\"state\":\"posted\"}',receipt_position=?2,settled_at=?3
+         WHERE position=?1 AND NOT EXISTS (SELECT 1 FROM outbound_entries WHERE receipt_position=?2)",
+        params![attempt, position, now],
     )?;
     if linked == 1 {
         tx.execute(
@@ -746,13 +822,41 @@ fn link_attempt(
             params![position, now],
         )?;
     }
+    Ok(linked == 1)
+}
+
+// The first observation may have lacked a nonce. Move only an unlinked,
+// independently verified receipt and retain any subsequent edit or deletion.
+fn recover_passive_post(
+    tx: &Transaction<'_>,
+    owner: &Route,
+    message: &str,
+    author: &str,
+    parent: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE outbound_entries AS p SET session_id=?3
+         WHERE guild_id=?1 AND channel_id=?2 AND session_id<>?3 AND message_id=?4
+         AND author_id=?5 AND parent IS ?6
+         AND NOT EXISTS(SELECT 1 FROM outbound_entries a WHERE a.receipt_position=p.position)",
+        params![
+            owner.guild_id,
+            owner.channel_id,
+            owner.session_id.to_string(),
+            message,
+            author,
+            parent
+        ],
+    )?;
     Ok(())
 }
 
 impl Journal {
+    /// `send_id` identifies a receipt verified against the authenticated bot
+    /// and the raw Discord reference. A passive observation can omit it.
     pub fn record_post(
         &self,
-        route: &Route,
+        observed_route: &Route,
         revision: &str,
         body: &Value,
         send_id: Option<&str>,
@@ -760,8 +864,8 @@ impl Journal {
     ) -> Result<Value> {
         ensure!(
             body["event"] == "posted"
-                && body["guild_id"] == route.guild_id
-                && body["channel_id"] == route.channel_id,
+                && body["guild_id"] == observed_route.guild_id
+                && body["channel_id"] == observed_route.channel_id,
             "invalid verified post route or event"
         );
         let message = body["message_id"]
@@ -791,8 +895,27 @@ impl Journal {
                 "invalid withheld create"
             );
         }
+        // Filtered Gateway receipts contain only the verified identity. A
+        // missing parent on a legacy envelope cannot establish a standalone.
+        let send_id = send_id.filter(|_| {
+            body.get("reply_to").is_some()
+                && (body["type"] == if parent.is_some() { 19 } else { 0 }
+                    || (hidden && body.get("type").is_none()))
+                && body.get("reference_kind").is_none()
+                && body.get("related_message_id").is_none()
+        });
         let (result, gap) = self.transaction(now, |tx| {
+            proactive::observe_create(tx, observed_route, Some(message), now)?;
+            let attempt = match send_id {
+                Some(id) => dispatched_attempt(tx, observed_route, parent, id)?,
+                None => None,
+            };
+            let route = attempt.as_ref().map_or(observed_route, |a| &a.route);
+            let echo = attempt.as_ref().is_none_or(|a| a.echo);
             let session = route.session_id.to_string();
+            if attempt.is_some() {
+                recover_passive_post(tx, route, message, author, parent)?;
+            }
             let old = post(tx, route, message)?;
             let mut gap = None;
             let (position, result) = if let Some(mut old) = old {
@@ -830,12 +953,15 @@ impl Journal {
                     (old.position, old.result)
                 }
             } else {
-                let Some((result, changed)) = observed_projection(tx, route, message, author, body)? else {
+                let Some((result, changed)) = observed_projection(tx, route, observed_route, message, author, body)? else {
                     return Ok((json!({"state":"unknown"}), None));
                 };
                 // The unique channel receipt retains its original Muse audience
                 // even when receipt metadata outlives a delivered echo.
-                let clock = latest_edit(tx, route, message)?.max(edit_timestamp(tx, body["edited_timestamp"].as_str())?);
+                let mut clock = latest_edit(tx, route, message)?.max(edit_timestamp(tx, body["edited_timestamp"].as_str())?);
+                if route != observed_route {
+                    clock = clock.max(latest_edit(tx, observed_route, message)?);
+                }
                 let inserted = tx.execute(
                     "INSERT INTO outbound_entries (guild_id,channel_id,session_id,parent,message_id,author_id,state,result,settled_at,edited_at,changed)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO NOTHING",
@@ -848,24 +974,33 @@ impl Journal {
                 let position = tx.last_insert_rowid();
                 if hidden {
                     preserve_posted_identity(tx, route, message)?;
-                } else if changed {
+                } else if echo && changed {
                     gap = enqueue_late_receipt(tx, route, body, revision, now)?;
-                } else {
+                } else if echo {
                     gap = Self::enqueue_tx(tx, route, None, revision, body, body["edited_timestamp"].as_str(), now)?;
                 }
                 (position, result)
             };
-            if let (Some(id), Some(parent)) = (send_id, parent) {
-                link_attempt(tx, route, parent, id, position, now)?;
+            if let Some(a) = &attempt && link_attempt(tx, a.position, position, now)? {
+                // A nonce-free create or edit may already be queued. Withdraw
+                // pending deliveries outside the confirmed audience.
+                tx.execute(
+                    "UPDATE envelopes SET state='discarded',body=NULL,settled_at=?5
+                     WHERE guild_id=?1 AND channel_id=?2 AND message_id=?4 AND state='pending'
+                     AND (session_id<>?3 OR (NOT ?6 AND event IN ('posted','receipt')))",
+                    params![route.guild_id, route.channel_id, session, message, now, echo],
+                )?;
             }
-            let result = if hidden && result["state"] != "deleted" {
+            let result = if route != observed_route {
+                json!({"state":"unknown"})
+            } else if hidden && result["state"] != "deleted" {
                 projection(route, message, parent, body)?
             } else {
                 send_receipt(result)
             };
             Ok((result, gap))
         })?;
-        log_gap(route, gap);
+        log_gap(observed_route, gap);
         Ok(result)
     }
 

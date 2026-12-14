@@ -1,11 +1,11 @@
 //! Create Message. Only the owner of a durable reservation may read the VM or POST.
 
 use super::{
-    Discord, Failure, REST_BYTES, Result, Route, StatusCode, now_seconds, project, rate_limit_wait,
-    read_json, valid_id,
+    Discord, Failure, REST_BYTES, Result, Route, StatusCode, now_seconds, project, read_json,
+    valid_id, wait_for_retry,
 };
 use crate::config::valid_vm_path;
-use crate::intake::author_revision;
+use crate::intake::author_revision_in_guild;
 use crate::journal::Journal;
 use crate::media::{ImageError, PreparedImage};
 use crate::vm_source::{InvalidImageSource, VmSource};
@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
+
+mod proactive;
 
 const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 const MAX_SUBSEQUENT: usize = 50;
@@ -107,14 +109,26 @@ enum Phase {
 }
 
 struct Attempt<'a> {
+    discord: &'a Discord,
     journal: &'a Journal,
     route: &'a Route,
-    parent: &'a str,
     send_id: String,
     phase: Phase,
 }
 
 impl Attempt<'_> {
+    fn settle(
+        &mut self,
+        result: std::result::Result<SendResult<()>, tokio::time::error::Elapsed>,
+    ) -> Value {
+        match result {
+            // Only a receipt linked to this reservation confirms the attempt.
+            Ok(Ok(())) => self.finish(json!({"state":"unknown"})),
+            Ok(Err(failure)) => self.finish(failure),
+            Err(_) => self.finish(Failure::Unavailable.response()),
+        }
+    }
+
     // A Gateway receipt can win while the HTTP response is missing or invalid.
     fn finish(&mut self, refusal: Value) -> Value {
         let outcome = if self.phase == Phase::Posting {
@@ -135,18 +149,97 @@ impl Attempt<'_> {
         }
     }
 
-    fn target_state(&self) -> SendResult<&'static str> {
-        self.journal
-            .target_state(self.route, self.parent, now_seconds())
-            .map_err(unavailable)
-    }
-
-    fn changed(&self) -> Value {
-        match self.target_state() {
+    fn changed(&self, parent: &str) -> Value {
+        match self.journal.target_state(self.route, parent, now_seconds()) {
             Ok("active") => refused("stale"),
             Ok(state) => refused(state),
-            Err(failure) => failure,
+            Err(error) => unavailable(error),
         }
+    }
+
+    fn rejected_dispatch(&mut self) -> SendResult<()> {
+        self.phase = Phase::RateLimited;
+        if self
+            .journal
+            .post_rejected(self.route, &self.send_id, now_seconds())
+            .map_err(unavailable)?
+        {
+            Ok(())
+        } else {
+            Err(Failure::Unavailable.response())
+        }
+    }
+
+    /// A 429 is the only response that permits a new dispatch. Clear the
+    /// durable write marker before any wait on a confirmed-unsent request.
+    async fn post(
+        &mut self,
+        request: reqwest::RequestBuilder,
+        deadline: Instant,
+        expires_at: Option<i64>,
+    ) -> SendResult<Option<Value>> {
+        if Instant::now() >= deadline {
+            return Err(Failure::Unavailable.response());
+        }
+        if !self.discord.global_limit_clear() {
+            self.rejected_dispatch()?;
+            self.discord
+                .wait_for_global_limit(deadline)
+                .await
+                .map_err(|e| e.response())?;
+            return Ok(None); // Recheck freshness after the wait.
+        }
+        if expires_at.is_some_and(|expiry| now_seconds() >= expiry) {
+            return Err(refused("expired"));
+        }
+        self.phase = Phase::Posting;
+        let response = request.send().await.map_err(|error| {
+            if error.is_connect() {
+                self.phase = Phase::Checking;
+            }
+            Failure::Unavailable.response()
+        })?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let observation = self.discord.observe_rate_limit(None, response, deadline);
+            let reset = self.rejected_dispatch();
+            // Read any body-only limit even when a Gateway receipt won the race.
+            let delay = observation.await;
+            reset?;
+            wait_for_retry(delay.map_err(|e| e.response())?, deadline)
+                .await
+                .map_err(|e| e.response())?;
+            return Ok(None);
+        }
+        if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+            self.phase = Phase::Checking;
+            let failure = match status {
+                StatusCode::BAD_REQUEST => Failure::Invalid,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Forbidden,
+                _ => Failure::from_status(status),
+            };
+            return Err(failure.response());
+        }
+        if status != StatusCode::OK {
+            return Err(Failure::Unavailable.response());
+        }
+        read_json(response, REST_BYTES)
+            .await
+            .map(Some)
+            .map_err(|e| e.response())
+    }
+
+    fn record(&self, raw: &Value, parent: Option<&str>, body: &Value) -> SendResult<()> {
+        self.journal
+            .record_post(
+                self.route,
+                &author_revision_in_guild(raw, parent, Some(&self.route.guild_id)),
+                body,
+                Some(&self.send_id),
+                now_seconds(),
+            )
+            .map_err(unavailable)?;
+        Ok(())
     }
 }
 
@@ -267,9 +360,9 @@ impl Discord {
             Err(error) => return unavailable(error),
         }
         let mut attempt = Attempt {
+            discord: self,
             journal,
             route,
-            parent: args.reply_to,
             send_id,
             phase: Phase::Checking,
         };
@@ -280,13 +373,8 @@ impl Discord {
         }
         let nonce = URL_SAFE_NO_PAD.encode(uuid.as_bytes());
         let run = self.post_reply(&mut attempt, &args, &nonce, access, deadline, vm);
-        match timeout_at(deadline, run).await {
-            // Only a receipt linked to this reservation confirms the attempt.
-            // If record_post found conflicting evidence the attempt is unknown.
-            Ok(Ok(())) => attempt.finish(json!({"state":"unknown"})),
-            Ok(Err(failure)) => attempt.finish(failure),
-            Err(_) => attempt.finish(Failure::Unavailable.response()),
-        }
+        let result = timeout_at(deadline, run).await;
+        attempt.settle(result)
     }
 
     async fn post_reply(
@@ -303,7 +391,7 @@ impl Discord {
         let url = format!("{}{path}", self.base);
         let payload = json!({
             "content":args.text, "nonce": nonce, "enforce_nonce":true,
-            "message_reference": {"type":0, "channel_id":route.channel_id, "message_id":attempt.parent, "fail_if_not_exists":true},
+            "message_reference": {"type":0, "channel_id":route.channel_id, "message_id":args.reply_to, "fail_if_not_exists":true},
             "allowed_mentions":{"parse":[], "replied_user":false}, "flags":SUPPRESS_NOTIFICATIONS
         });
         let staged = if let Some(source) = &args.source {
@@ -314,7 +402,7 @@ impl Discord {
                 .await
                 .expect("open staging semaphore");
             let revision = self
-                .fresh_trigger(attempt, &path, &access.bot, deadline)
+                .fresh_trigger(attempt.journal, route, args.reply_to, &access.bot, deadline)
                 .await?;
             let bytes = vm.read(source.vm_path, deadline).await.map_err(|error| {
                 if error.is::<InvalidImageSource>() {
@@ -352,7 +440,7 @@ impl Discord {
         loop {
             access.require_write()?;
             let revision = self
-                .fresh_trigger(attempt, &path, &access.bot, deadline)
+                .fresh_trigger(attempt.journal, route, args.reply_to, &access.bot, deadline)
                 .await?;
             if staged.as_ref().is_some_and(|s| s.revision != revision) {
                 return Err(refused("stale"));
@@ -369,7 +457,7 @@ impl Discord {
                 .journal
                 .start_post(
                     route,
-                    attempt.parent,
+                    args.reply_to,
                     &attempt.send_id,
                     &revision,
                     staged.as_ref().map(|s| &s.sha256),
@@ -377,59 +465,20 @@ impl Discord {
                 )
                 .map_err(unavailable)?
             {
-                return Err(attempt.changed());
+                return Err(attempt.changed(args.reply_to));
             }
-            if Instant::now() >= deadline {
-                return Err(Failure::Unavailable.response());
-            }
-            attempt.phase = Phase::Posting;
-            let resp = request.send().await.map_err(|error| {
-                if error.is_connect() {
-                    attempt.phase = Phase::Checking;
-                }
-                Failure::Unavailable.response()
-            })?;
-            let status = resp.status();
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                // A restart during backoff must recover this definite rejection.
-                // The next POST sets the dispatch marker again after preflight.
-                attempt.phase = Phase::RateLimited;
-                if !attempt
-                    .journal
-                    .post_rejected(route, &attempt.send_id, now_seconds())
-                    .map_err(unavailable)?
-                {
-                    return Err(Failure::Unavailable.response());
-                }
-                rate_limit_wait(resp, deadline)
-                    .await
-                    .map_err(|e| e.response())?;
+            let Some(raw) = attempt.post(request, deadline, None).await? else {
                 access = self
                     .channel_access(route, deadline)
                     .await
                     .map_err(|e| e.response())?;
                 continue;
-            }
-            if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
-                attempt.phase = Phase::Checking;
-                let failure = match status {
-                    StatusCode::BAD_REQUEST => Failure::Invalid,
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Forbidden,
-                    _ => Failure::from_status(status),
-                };
-                return Err(failure.response());
-            }
-            if status != StatusCode::OK {
-                return Err(Failure::Unavailable.response());
-            }
-            let raw = read_json(resp, REST_BYTES)
-                .await
-                .map_err(|e| e.response())?;
+            };
             if staged.as_ref().is_some_and(|s| !s.confirmed_by(&raw)) {
                 return Err(Failure::Unavailable.response());
             }
             let body = self
-                .confirm_post(&raw, route, &access.bot, attempt.parent, nonce)
+                .confirm_post(&raw, route, &access.bot, Some(args.reply_to), nonce)
                 .ok_or_else(|| Failure::Unavailable.response())?;
             if staged.is_some()
                 && body["truncated_fields"].as_array().is_some_and(|fields| {
@@ -440,33 +489,35 @@ impl Discord {
             {
                 return Err(Failure::Unavailable.response());
             }
-            attempt
-                .journal
-                .record_post(
-                    route,
-                    &author_revision(&raw, Some(attempt.parent)),
-                    &body,
-                    Some(&attempt.send_id),
-                    now_seconds(),
-                )
-                .map_err(unavailable)?;
-            return Ok(());
+            return attempt.record(&raw, Some(args.reply_to), &body);
         }
+    }
+
+    pub(super) async fn require_channel_write(
+        &self,
+        route: &Route,
+        deadline: Instant,
+    ) -> SendResult<()> {
+        self.channel_access(route, deadline)
+            .await
+            .map_err(|e| e.response())?
+            .require_write()
     }
 
     async fn fresh_trigger(
         &self,
-        attempt: &Attempt<'_>,
-        path: &str,
+        journal: &Journal,
+        route: &Route,
+        parent: &str,
         bot: &str,
         deadline: Instant,
     ) -> SendResult<String> {
-        let state = attempt.target_state()?;
+        let state = journal
+            .target_state(route, parent, now_seconds())
+            .map_err(unavailable)?;
         if state != "active" {
             return Err(refused(state));
         }
-        let route = attempt.route;
-        let parent = attempt.parent;
         let raw = self
             .get_message(route, parent, deadline)
             .await
@@ -492,8 +543,7 @@ impl Discord {
         if body["event"] != "create"
             || body["author_is_bot"] != false
             || !matches!(body["type"].as_u64(), Some(0 | 19))
-            || attempt
-                .journal
+            || journal
                 .admitted_author(route, parent)
                 .map_err(unavailable)?
                 .as_deref()
@@ -501,14 +551,15 @@ impl Discord {
         {
             return Err(Failure::Unavailable.response());
         }
-        let revision = author_revision(&raw, body["reply_to"].as_str());
-        if !attempt
-            .journal
-            .target_matches(route, parent, &revision, now_seconds())
-            .map_err(unavailable)?
-        {
-            return Err(attempt.changed());
+        let revision =
+            author_revision_in_guild(&raw, body["reply_to"].as_str(), Some(&route.guild_id));
+        let state = journal
+            .target_revision_state(route, parent, &revision, now_seconds())
+            .map_err(unavailable)?;
+        if state != "active" {
+            return Err(refused(state));
         }
+        let path = format!("/channels/{}/messages", route.channel_id);
         let history = self
             .get(
                 &format!("{path}?after={parent}&limit={}", MAX_SUBSEQUENT + 1),
@@ -566,22 +617,41 @@ impl Discord {
         Ok(())
     }
 
+    pub(crate) fn is_own_post(raw: &Value, route: &Route, bot: &str, parent: Option<&str>) -> bool {
+        if !in_route(raw, route)
+            || raw["author"]["id"] != bot
+            || raw["author"].get("bot").is_some_and(|flag| flag != true)
+            || !raw["webhook_id"].is_null()
+        {
+            return false;
+        }
+        let Some(parent) = parent else {
+            return Self::is_standalone_text_post(raw);
+        };
+        let id = raw["id"].as_str().and_then(|id| id.parse::<u64>().ok());
+        let embedded = &raw["referenced_message"];
+        id.zip(parent.parse::<u64>().ok())
+            .is_some_and(|(id, parent)| id > parent)
+            && raw.get("flags").is_none_or(Value::is_u64)
+            && raw
+                .get("message_snapshots")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            && (embedded.is_null() || embedded["id"] == parent)
+            && reply_to(raw, route, parent) == Some(true)
+    }
+
     fn confirm_post(
         &self,
         raw: &Value,
         route: &Route,
         bot: &str,
-        parent: &str,
+        parent: Option<&str>,
         nonce: &str,
     ) -> Option<Value> {
         let id = raw["id"].as_str().filter(|s| valid_id(s))?;
-        if !in_route(raw, route)
-            || id.parse::<u64>().ok()? <= parent.parse::<u64>().ok()?
-            || raw["author"]["id"] != bot
-            || raw["author"].get("bot").is_some_and(|flag| flag != true)
-            || !raw["webhook_id"].is_null()
-            || reply_to(raw, route, parent) != Some(true)
-            || raw.get("nonce").is_some_and(|v| !v.is_null() && v != nonce)
+        // Discord can omit the nonce on the HTTP response to a reply.
+        if !Self::is_own_post(raw, route, bot, parent)
+            || ((parent.is_none() || !raw["nonce"].is_null()) && raw["nonce"] != nonce)
         {
             return None;
         }
@@ -589,11 +659,11 @@ impl Discord {
         if self.config.inbound_text(text).is_none() {
             return Some(json!({"v":1, "event":"posted", "guild_id":route.guild_id,
                 "channel_id":route.channel_id, "message_id":id, "reply_to":parent, "author_id":bot,
-                "type":19, "author_is_bot":true, "is_owner_message":bot == self.config.owner_user_id,
+                "type":raw["type"], "author_is_bot":true, "is_owner_message":bot == self.config.owner_user_id,
                 "timestamp":crate::message::timestamp(&raw["timestamp"])?, "context_state":"filtered"}));
         }
         let body = project(raw, route, None, bot, &self.config)?;
-        (body["reply_to"] == parent).then_some(body)
+        (body["reply_to"].as_str() == parent).then_some(body)
     }
 }
 

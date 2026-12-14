@@ -10,10 +10,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+#[cfg(test)]
+mod attachment_fixture;
+mod cdn;
+mod fetch_attachment;
 mod inbound_image;
 mod mutation;
 mod recovery;
+pub(crate) mod scratchpad;
 mod send;
+mod typing;
+mod typing_limits;
 
 use crate::now_seconds;
 
@@ -28,6 +35,8 @@ pub struct Discord {
     config: Arc<Config>,
     base: String,
     mutation_lock: tokio::sync::Mutex<()>,
+    attachment_slots: tokio::sync::Semaphore,
+    typing_limits: std::sync::Mutex<typing_limits::TypingLimits>,
 }
 
 pub(crate) enum DeliveryView {
@@ -60,14 +69,17 @@ enum Failure {
 type Result<T> = std::result::Result<T, Failure>;
 
 impl Failure {
-    fn response(&self) -> Value {
-        let reason = match self {
+    fn reason(&self) -> &'static str {
+        match self {
             Self::Invalid => "invalid",
             Self::Forbidden => "forbidden",
             Self::Filtered => "filtered",
             Self::Missing | Self::Unavailable => "unavailable",
-        };
-        json!({"state":"refused", "reason":reason})
+        }
+    }
+
+    fn response(&self) -> Value {
+        json!({"state":"refused", "reason":self.reason()})
     }
 
     fn from_status(status: StatusCode) -> Self {
@@ -162,6 +174,8 @@ impl Discord {
             config,
             base: API.into(),
             mutation_lock: tokio::sync::Mutex::new(()),
+            attachment_slots: tokio::sync::Semaphore::new(2),
+            typing_limits: Default::default(),
         })
     }
 
@@ -199,20 +213,30 @@ impl Discord {
         }
         // Write handlers own the deadline so cancellation cannot erase the
         // distinction between a definite refusal and an ambiguous write.
-        if matches!(command, "discord.send" | "discord.edit" | "discord.delete") {
+        if command == "discord.fetch_attachment" {
+            return self.fetch_attachments(vm, args, deadline).await;
+        }
+        if matches!(
+            command,
+            "discord.send" | "discord.post_proactive" | "discord.edit" | "discord.delete"
+        ) {
             let Some(journal) = journal else {
                 return Failure::Unavailable.response();
             };
-            let result = if command == "discord.send" {
-                self.send_text(journal, args, deadline, vm).await
-            } else {
-                self.change_post(journal, command, args, deadline).await
+            let result = match command {
+                "discord.send" => self.send_text(journal, args, deadline, vm).await,
+                "discord.post_proactive" => self.post_proactive(journal, args, deadline).await,
+                _ => self.change_post(journal, command, args, deadline).await,
             };
             return self.receipt_view(result);
         }
         let mut possible_write = false;
         let run = async {
             match command {
+                "discord.scratchpad" => {
+                    self.change_note(journal.ok_or(Failure::Unavailable)?, args, deadline)
+                        .await
+                }
                 "discord.list_channels" => {
                     self.list(
                         ListArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
@@ -337,8 +361,14 @@ impl Discord {
                             .is_some_and(|s| self.config.inbound_text(s).is_none());
                     let state = if filtered { "filtered" } else { "unavailable" };
                     if queued["event"] == "update" {
-                        let revision =
-                            format!("{state}:{}", crate::intake::author_revision(&raw, None));
+                        let revision = format!(
+                            "{state}:{}",
+                            crate::intake::author_revision_in_guild(
+                                &raw,
+                                None,
+                                Some(&route.guild_id)
+                            )
+                        );
                         let body = json!({
                             "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
                             "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
@@ -373,7 +403,11 @@ impl Discord {
                         edited_at,
                     });
                 }
-                let revision = crate::intake::author_revision(&raw, body["reply_to"].as_str());
+                let revision = crate::intake::author_revision_in_guild(
+                    &raw,
+                    body["reply_to"].as_str(),
+                    Some(&route.guild_id),
+                );
                 let candidate = if body["author_id"] == bot {
                     None
                 } else {
@@ -473,6 +507,7 @@ impl Discord {
 
     async fn get_response(&self, path: &str, deadline: Instant) -> Result<Response> {
         loop {
+            self.wait_for_global_limit(deadline).await?;
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable);
             }
@@ -485,7 +520,8 @@ impl Discord {
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
                 return Ok(response);
             }
-            rate_limit_wait(response, deadline).await?;
+            self.wait_for_authenticated_retry(response, deadline)
+                .await?;
         }
     }
 
@@ -719,6 +755,9 @@ impl Discord {
             if *possible_write && has_own_reaction(&raw, args.emoji) {
                 return Ok(receipt());
             }
+            if !self.global_limit_clear() {
+                continue; // The next GET waits, then rechecks this target.
+            }
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable);
             }
@@ -734,7 +773,7 @@ impl Discord {
                 Ok(resp) if resp.status() == StatusCode::NO_CONTENT => return Ok(receipt()),
                 Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
                     *possible_write = earlier_ambiguity;
-                    rate_limit_wait(resp, deadline).await?;
+                    self.wait_for_authenticated_retry(resp, deadline).await?;
                     continue;
                 }
                 Ok(resp)
@@ -800,26 +839,46 @@ async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
 }
 
 async fn rate_limit_wait(response: Response, deadline: Instant) -> Result<()> {
-    let header = response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok());
-    let seconds = match header {
-        Some(s) => s,
-        None => read_json(response, 4096).await?["retry_after"]
-            .as_f64()
-            .ok_or(Failure::Unavailable)?,
-    };
-    let delay = Duration::try_from_secs_f64(seconds)
-        .map_err(|_| Failure::Unavailable)?
-        .max(Duration::from_millis(1));
+    let delay = rate_limit_delay(response).await?;
+    wait_for_retry(delay, deadline).await
+}
+
+async fn wait_for_retry(delay: Duration, deadline: Instant) -> Result<()> {
     let until = Instant::now()
         .checked_add(delay)
         .filter(|t| *t < deadline)
         .ok_or(Failure::Unavailable)?;
     sleep_until(until).await;
     Ok(())
+}
+
+async fn rate_limit_delay(response: Response) -> Result<Duration> {
+    let header = retry_after(response.headers());
+    match header {
+        Some(delay) => Ok(delay),
+        None => body_retry_after(&read_json(response, 4096).await?).ok_or(Failure::Unavailable),
+    }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())?
+        .parse()
+        .ok()?;
+    retry_duration(seconds)
+}
+
+fn body_retry_after(body: &Value) -> Option<Duration> {
+    retry_duration(body["retry_after"].as_f64()?)
+}
+
+fn retry_duration(seconds: f64) -> Option<Duration> {
+    Some(
+        Duration::try_from_secs_f64(seconds)
+            .ok()?
+            .max(Duration::from_millis(1)),
+    )
 }
 
 #[cfg(test)]

@@ -1,4 +1,9 @@
-//! The same-channel, text-only view of a Discord REST message.
+//! The shared, same-channel projection of a Discord Gateway or REST message.
+
+mod components;
+mod media;
+
+use media::{Role, Uploads};
 
 use crate::config::{Config, Route, valid_id};
 use serde_json::{Map, Value, json};
@@ -122,11 +127,21 @@ fn texts(out: &mut Value, raw: &Value, keys: &[&str], config: &Config) {
 }
 
 fn collection(v: Option<&Value>, f: impl FnMut(&Value) -> Option<Value>) -> Option<Value> {
+    limited_collection(v, usize::MAX, f)
+}
+
+fn limited_collection(
+    v: Option<&Value>,
+    limit: usize,
+    f: impl FnMut(&Value) -> Option<Value>,
+) -> Option<Value> {
     let v = v?;
     if v.is_null() {
         return Some(Value::Null);
     }
-    Some(Value::Array(v.as_array()?.iter().filter_map(f).collect()))
+    Some(Value::Array(
+        v.as_array()?.iter().take(limit).filter_map(f).collect(),
+    ))
 }
 
 fn emoji(v: &Value, config: &Config) -> Option<Value> {
@@ -187,70 +202,48 @@ fn poll(v: &Value, config: &Config) -> Option<Value> {
     Some(out)
 }
 
-fn component(v: &Value, config: &Config) -> Option<Value> {
-    let kind = v["type"].as_u64()?;
-    let mut out = json!({"type":kind});
-    match kind {
-        12 => {
-            // Media Gallery
-            put(
-                &mut out,
-                "items",
-                collection(v.get("items"), |item| {
-                    item.as_object()?;
-                    let mut visible = json!({});
-                    texts(&mut visible, item, &["description"], config);
-                    Some(visible)
-                }),
-            );
-            return Some(out);
-        }
-        13 => {
-            // File: Discord supplies the display name on the component itself.
-            texts(&mut out, v, &["name"], config);
-            return Some(out);
-        }
-        _ => {}
+fn embed(v: &Value, rich: bool, uploads: &Uploads, config: &Config) -> Option<Value> {
+    let kind = v["type"].as_str()?;
+    if !matches!(
+        kind,
+        "rich"
+            | "image"
+            | "video"
+            | "audio"
+            | "gifv"
+            | "article"
+            | "link"
+            | "poll_result"
+            | "components"
+    ) {
+        return None;
     }
-    texts(
-        &mut out,
-        v,
-        &["label", "content", "text", "description", "placeholder"],
-        config,
-    );
-    put(&mut out, "emoji", emoji(&v["emoji"], config));
-    put(
-        &mut out,
-        "options",
-        collection(v.get("options"), |item| {
-            item.as_object()?;
-            let mut option = json!({});
-            texts(&mut option, item, &["label", "description"], config);
-            put(&mut option, "emoji", emoji(&item["emoji"], config));
-            Some(option)
-        }),
-    );
-    put(
-        &mut out,
-        "components",
-        collection(v.get("components"), |item| component(item, config)),
-    );
-    put(
-        &mut out,
-        "accessory",
-        v.get("accessory").and_then(|v| component(v, config)),
-    );
-    Some(out)
-}
-
-fn embed(v: &Value, rich: bool, config: &Config) -> Option<Value> {
-    let mut out = json!({"type": text(&v["type"],config)?});
+    let mut out = json!({"type": text(&v["type"], config)?});
+    let video = if kind == "gifv" {
+        Role::Animation
+    } else {
+        Role::Video
+    };
+    let thumbnail = if matches!(kind, "gifv" | "video") || v["video"].is_object() {
+        Role::Poster
+    } else {
+        Role::Image
+    };
+    for (key, role) in [
+        ("image", Role::Image),
+        ("thumbnail", thumbnail),
+        ("video", video),
+    ] {
+        if v[key].is_object() {
+            out[key] = uploads.media(&v[key], role);
+        }
+    }
     if rich && v["type"] == "rich" {
         texts(&mut out, v, &["title", "description"], config);
         put(
             &mut out,
             "fields",
-            collection(v.get("fields"), |f| {
+            limited_collection(v.get("fields"), 25, |f| {
                 f.as_object()?;
                 let mut field = json!({});
                 texts(&mut field, f, &["name", "value"], config);
@@ -410,11 +403,9 @@ pub(crate) fn project_fields(
         "mention_everyone",
         raw["mention_everyone"].as_bool().map(Value::from),
     );
-    put(
-        &mut out,
-        "attachments",
-        collection(raw.get("attachments"), |v| attachment(v, config)),
-    );
+    let component_files = crate::uploads::verified_component_uploads(raw, &route.guild_id, None);
+    let (uploads, attachments) = Uploads::project(raw, &component_files, &route.channel_id, config);
+    put(&mut out, "attachments", attachments);
     put(
         &mut out,
         "sticker_items",
@@ -438,9 +429,10 @@ pub(crate) fn project_fields(
     put(
         &mut out,
         "components",
-        collection(raw.get("components"), |v| component(v, config)),
+        components::project(raw, &uploads, config),
     );
-    let content = admitted_text.to_ascii_lowercase();
+    // A redacted authored link can still be the source of an automatic preview.
+    let content = raw["content"].as_str()?.to_ascii_lowercase();
     let rich = row.bot
         && out.get("reference_kind").is_none()
         && ((raw["message_reference"].is_null() && raw["referenced_message"].is_null())
@@ -455,8 +447,9 @@ pub(crate) fn project_fields(
     put(
         &mut out,
         "embeds",
-        collection(raw.get("embeds"), |v| embed(v, rich, config)),
+        limited_collection(raw.get("embeds"), 10, |v| embed(v, rich, &uploads, config)),
     );
+    media::share_animation(&mut out);
     put(
         &mut out,
         "reactions",
@@ -619,6 +612,8 @@ fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
 
 #[cfg(test)]
 mod tests {
+    mod media;
+
     use super::*;
     use std::fs;
 
@@ -890,15 +885,19 @@ mod tests {
             {"type":13,"name":"release notes.pdf","file":{"url":"attachment://source.pdf"}},
             {"type":13,"name":"fixture-credential","file":{"url":"attachment://other.pdf"}},
             {"type":13,"description":"internal","file":{"filename":"unknown","url":"https://example.test/file"}},
-            {"type":2,"name":"internal","items":[{"description":"internal"}]}
+            {"type":1,"components":[{"type":2,"name":"internal","items":[{"description":"internal"}]}]}
         ]);
         let out = view(&raw, &cfg).unwrap();
         assert_eq!(
             out["components"],
             json!([
-                {"type":12,"items":[{"description":"A snowy peak"},{},{"description":null}]},
-                {"type":13,"name":"release notes.pdf"},
-                {"type":13}, {"type":13}, {"type":2}
+                {"type":12,"items":[{"description":"A snowy peak","media":{"source":"external"}},
+                                     {"media":{"source":"unavailable"}},
+                                     {"description":null,"media":{"source":"unavailable"}}]},
+                {"type":13,"name":"release notes.pdf","file":{"source":"unavailable","presentation":"file"}},
+                {"type":13,"file":{"source":"unavailable","presentation":"file"}},
+                {"type":13,"file":{"source":"unavailable","presentation":"file"}},
+                {"type":1,"components":[{"type":2}]}
             ])
         );
     }
@@ -919,6 +918,7 @@ mod tests {
         );
         for (key, value) in [
             ("content", json!("visit HTTPS://example.test")),
+            ("content", json!("visit https://localhost/private")),
             ("flags", json!(1)),
             ("flags", json!(2)),
             ("message_reference", json!({"type":1})),

@@ -4,6 +4,12 @@ owner_user_id = "8300"
 muse_skills_dir = "workspace/custom-skills"
 private_phrases = []
 
+[guilds."8000"]
+# Set to ["8100"] to allow occasional standalone posts in that channel.
+proactive_channels = []
+# With "8100" enabled above, uncomment for a 90-minute cooldown (default 1440).
+# proactive_cooldown_minutes = { "8100" = 90 }
+
 [guilds."8000".channels]
 "8100" = "502975d7-ae79-4320-b154-5af11414b775"
 "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13" # separately allowed thread

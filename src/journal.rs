@@ -16,8 +16,12 @@ use sha2::{Digest, Sha256};
 use crate::config::{Route, valid_id};
 
 mod outbound;
+pub(crate) mod proactive;
+pub(crate) mod scratchpad;
+pub use proactive::ProactiveReservation;
 
 const LIFETIME: i64 = 15 * 60;
+pub(crate) const PROACTIVE_TTL: i64 = 15 * 60;
 const RETENTION: i64 = 7 * 24 * 60 * 60;
 const BACKLOG: i64 = 128;
 const DATABASE_BYTES: i64 = 256 * 1024 * 1024;
@@ -219,6 +223,8 @@ impl Journal {
             [now],
         )?;
         outbound::prune(&tx, now.saturating_sub(RETENTION))?;
+        proactive::prune(&tx, now)?;
+        scratchpad::prune(&tx, now)?;
         let result = op(&tx)?;
         tx.commit()?;
         if expired > 0 {
@@ -335,6 +341,9 @@ impl Journal {
             .as_str()
             .filter(|e| matches!(*e, "create" | "posted" | "update" | "delete"))
             .context("invalid envelope event")?;
+        if event == "create" {
+            proactive::observe_create(tx, route, Some(message), now)?;
+        }
         let author = match &body["author_id"] {
             Value::Null => None,
             value => Some(
@@ -390,6 +399,20 @@ impl Journal {
         if (body_bearing || edited_at.is_some()) && edited_at < clock {
             return Ok(None);
         }
+        // Discord can replay a create or an edit at the same timestamp. A
+        // conflicting source is enough to withdraw its notes even if the
+        // envelope itself cannot establish a new delivery order.
+        let note_source =
+            body_bearing && human_message(body) && scratchpad::supported_reference(body);
+        scratchpad::observe_source(
+            tx,
+            route,
+            message,
+            note_source.then_some(revision),
+            author,
+            edited_at.as_deref(),
+            now,
+        )?;
         let last: Option<(i64, String, Vec<u8>, Option<String>)> = tx.query_row(
                 "SELECT e.id, e.event, e.revision_hash, d.parent_state
                  FROM message_observations e LEFT JOIN envelope_details d ON d.id = e.id
@@ -518,6 +541,12 @@ impl Journal {
                           AND session_id = ?4 AND message_id = ?5 AND author_id = ?6 AND state = 'pending'
                           AND event = 'create' AND id < ?1)",
                         params![id, route.guild_id, route.channel_id, session, message, author])?;
+            }
+            if !note_source {
+                tx.execute(
+                    "UPDATE reply_targets SET note_revoked_id=envelope_id WHERE envelope_id=?1",
+                    [id],
+                )?;
             }
         }
         if !creation {
@@ -719,6 +748,15 @@ impl Journal {
             if state == "deleted" {
                 record_deletion(tx, route, &message, now)?;
             } else {
+                scratchpad::observe_source(
+                    tx,
+                    route,
+                    &message,
+                    None,
+                    None,
+                    edited_at.as_deref(),
+                    now,
+                )?;
                 outbound::withhold_post(tx, route, &message, state, edited_at.as_deref(), now)?;
                 tx.execute(
                     "INSERT INTO envelope_details (id, parent_state, edited_at) VALUES (?1, ?2, ?3)
@@ -839,6 +877,7 @@ fn latest_edit(tx: &Transaction<'_>, route: &Route, message: &str) -> Result<Opt
 }
 
 fn record_deletion(tx: &Transaction<'_>, route: &Route, message: &str, now: i64) -> Result<()> {
+    scratchpad::observe_source(tx, route, message, None, None, None, now)?;
     outbound::withhold_post(tx, route, message, "deleted", None, now)?;
     tx.execute(
         "INSERT INTO unseen_deletes (guild_id, channel_id, session_id, message_id, observed_at)

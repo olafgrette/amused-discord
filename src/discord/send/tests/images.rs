@@ -1,4 +1,5 @@
 use super::*;
+use crate::vm_source::AttachmentUploadError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VM_PATH: &str = "workspace/amused-discord/outbox/81/100/private draft 世界";
@@ -74,6 +75,15 @@ impl VmSource for Vm {
             }
             result
         })
+    }
+
+    fn write_attachment<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+        _: Instant,
+    ) -> amused_sdk::BoxFuture<'a, std::result::Result<(), AttachmentUploadError>> {
+        panic!("outgoing images must only read the VM")
     }
 }
 

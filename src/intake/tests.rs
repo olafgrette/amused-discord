@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
 use crate::journal::Delivery;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -7,6 +8,36 @@ use tokio::net::TcpListener;
 const BOT: &str = "8400";
 const CHANNEL: &str = "8100";
 const OWNER: &str = "8300";
+
+#[tokio::test]
+async fn withheld_duplicate_creates_withdraw_note_authority_on_an_ordinary_route() {
+    let f = Fixture::new().await;
+    let mut original = message("8200", OWNER, "A visible source");
+    original["channel_id"] = "8101".into();
+    let mut second = original.clone();
+    second["id"] = "8201".into();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", original.clone()),
+        event("MESSAGE_CREATE", second.clone()),
+    ])
+    .await;
+    let db = rusqlite::Connection::open(f._dir.path().join("state/journal.sqlite3")).unwrap();
+    let revoked = || {
+        db.query_row(
+            "SELECT count(*) FROM reply_targets WHERE note_revoked_id = envelope_id",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(revoked(), 0);
+    original["content"] = "withheld".into();
+    second["webhook_id"] = "9001".into();
+    f.ingest(vec![event("MESSAGE_CREATE", original)]).await;
+    assert_eq!(revoked(), 1);
+    f.ingest(vec![event("MESSAGE_CREATE", second)]).await;
+    assert_eq!(revoked(), 2);
+}
 
 fn message(message_id: &str, author: &str, text: &str) -> Value {
     static SENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -52,6 +83,8 @@ impl Fixture {
             owner_user_id = "8300"
             muse_skills_dir = "skills"
             private_phrases = ["withheld"]
+            [guilds."8000"]
+            proactive_channels = ["8100"]
             [guilds."8000".channels]
             "8100" = "502975d7-ae79-4320-b154-5af11414b775"
             "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13"
@@ -148,6 +181,45 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn scoped_creates_count_even_when_their_projection_is_withheld() {
+    let now = crate::now_seconds();
+    let id = (((now - 30) * 1000 - 1_420_070_400_000) << 22).to_string();
+    for (author, webhook, message_id) in [
+        (json!({"id":OWNER}), Value::Null, json!(id)),
+        (json!({"id":"8500","bot":true}), Value::Null, json!(id)),
+        (json!({"id":"8501","bot":true}), json!("8501"), json!(id)),
+        (json!({"id":BOT,"bot":true}), Value::Null, json!(id)),
+        (json!({}), Value::Null, json!(id)),
+        (json!({"id":OWNER}), Value::Null, json!("bad")),
+    ] {
+        let f = Fixture::new().await;
+        let route = &f.config.routes[CHANNEL];
+        let mut raw = message(&id, OWNER, "withheld body stays private");
+        raw["author"] = author;
+        raw["webhook_id"] = webhook;
+        raw["id"] = message_id;
+        f.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
+        assert!(f.drain(CHANNEL).is_empty());
+        let offer = "00000000-0000-4000-8000-000000000001";
+        assert!(
+            !f.journal
+                .offer_proactive(route, offer, None, DEFAULT_COOLDOWN, now)
+                .unwrap()
+        );
+        assert!(
+            f.journal
+                .offer_proactive(&f.config.routes["8101"], offer, None, DEFAULT_COOLDOWN, now)
+                .unwrap()
+        );
+        let db = std::fs::read(f._dir.path().join("state/journal.sqlite3")).unwrap();
+        assert!(
+            !db.windows(b"withheld body".len())
+                .any(|s| s == b"withheld body")
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_creates_use_only_the_outer_route_and_author() {
     let f = Fixture::new().await;
     let human = message(
@@ -210,6 +282,73 @@ async fn mixed_creates_use_only_the_outer_route_and_author() {
     assert_eq!(rows[0]["is_direct_address"], true);
     assert_eq!(rows[0]["reference_kind"], "cross_channel");
     assert!(rows[0].get("reply_context").is_none());
+}
+
+#[tokio::test]
+async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
+    use crate::journal::ProactiveReservation::{Claimed, Outcome};
+
+    let f = Fixture::new().await;
+    let route = &f.config.routes[CHANNEL];
+    let now = crate::now_seconds();
+    let id = "13202c52-10e4-41f3-97bd-04b986837334";
+    let draft = "safe draft";
+    assert!(
+        f.journal
+            .offer_proactive(route, id, None, DEFAULT_COOLDOWN, now)
+            .unwrap()
+    );
+    assert!(matches!(
+        f.journal.reserve_proactive(route, id, draft, now).unwrap(),
+        Claimed { .. }
+    ));
+    assert!(f.journal.start_proactive_post(route, id, now).unwrap());
+    let mut raw = message("8200", BOT, "https://example.test/withheld");
+    raw["author"]["bot"] = true.into();
+    raw["nonce"] = "EyAsUhDkQfOXvQS5hoNzNA".into();
+    raw["embeds"] = json!([{"type":"link","url":"https://example.test/withheld"}]);
+    let mut index = 0;
+    for text in ["visible", "withheld"] {
+        for (key, value) in [
+            ("message_reference", json!({"type":1})),
+            ("attachments", json!([{"id":"8500","filename":"pic.png"}])),
+            ("message_reference", json!({"broken":true})),
+            ("message_snapshots", json!({})),
+            ("flags", json!("invalid")),
+            ("author", json!({"id":BOT,"bot":false})),
+            ("content", json!(" ")),
+            ("poll", json!({"question":{"text":"poll"}})),
+            ("components", json!([{"type":2}])),
+            ("sticker_items", json!([{"id":"8501"}])),
+        ] {
+            let mut other = raw.clone();
+            index += 1;
+            let message_id = (8200 + index).to_string();
+            other["id"] = json!(message_id);
+            other["content"] = text.into();
+            other[key] = value;
+            f.ingest(vec![event("MESSAGE_CREATE", other)]).await;
+            // Keep the independent own-post receipt without linking its nonce.
+            assert_eq!(
+                f.journal
+                    .post_author(route, &message_id)
+                    .unwrap()
+                    .as_deref(),
+                Some(BOT)
+            );
+            assert_eq!(
+                f.journal.reserve_proactive(route, id, draft, now).unwrap(),
+                Outcome(json!({"state":"pending"}))
+            );
+        }
+    }
+    f.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
+    assert_eq!(
+        f.journal.reserve_proactive(route, id, draft, now).unwrap(),
+        Outcome(
+            json!({"state":"posted","channel_id":CHANNEL,"message_id":"8200","reply_to":null,"context_state":"filtered"})
+        )
+    );
 }
 
 #[tokio::test]
@@ -521,6 +660,74 @@ fn revision_tracks_only_full_author_content_and_poll_definitions() {
     raw["attachments"].as_array_mut().unwrap().reverse();
     assert_ne!(author_revision(&raw, Some("81")), digest);
     assert_ne!(author_revision(&copy, None), digest);
+}
+
+#[tokio::test]
+async fn replacing_a_component_upload_changes_the_revision_without_an_edit_timestamp() {
+    let fixture = Fixture::new().await;
+    let component = |id: &str, signature: &str| {
+        json!({"type":13,"file":{"attachment_id":id,"content_type":"text/plain",
+            "url":format!("https://cdn.discordapp.com/attachments/{CHANNEL}/{id}/note.txt?hm={signature}")}})
+    };
+    let mut raw = message("8206", OWNER, "read the attached note");
+    raw["components"] = json!([component("8510", "first")]);
+    fixture
+        .ingest(vec![event("MESSAGE_CREATE", raw.clone())])
+        .await;
+    let revision = author_revision(&raw, None);
+    assert_eq!(fixture.drain(CHANNEL)[0]["attachments"][0]["id"], "8510");
+
+    raw["components"] = json!([component("8510", "rotated")]);
+    assert_eq!(author_revision(&raw, None), revision);
+    fixture
+        .ingest(vec![event("MESSAGE_UPDATE", raw.clone())])
+        .await;
+    assert!(fixture.drain(CHANNEL).is_empty());
+
+    raw["components"] = json!([component("8511", "replacement")]);
+    assert_ne!(author_revision(&raw, None), revision);
+    fixture.ingest(vec![event("MESSAGE_UPDATE", raw)]).await;
+    let changes = fixture.drain(CHANNEL);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["event"], "update");
+    assert_eq!(changes[0]["attachments"][0]["id"], "8511");
+}
+
+#[test]
+fn rest_and_gateway_use_the_same_guild_for_component_revisions() {
+    let mut gateway = message("8206", OWNER, "file");
+    gateway["type"] = 19.into();
+    gateway["message_reference"] =
+        json!({"type":0,"message_id":"81","channel_id":CHANNEL,"guild_id":"8000"});
+    gateway["components"] = json!([{"type":13,"file":{"attachment_id":"8510",
+        "url":format!("https://cdn.discordapp.com/attachments/{CHANNEL}/8510/note.txt")}}]);
+    let mut rest = gateway.clone();
+    rest.as_object_mut().unwrap().remove("guild_id");
+    let local = author_revision_in_guild(&rest, Some("81"), Some("8000"));
+    assert_eq!(author_revision(&gateway, Some("81")), local);
+    let without_file = |raw: &Value, parent| {
+        let mut plain = raw.clone();
+        plain["components"] = json!([]);
+        author_revision_in_guild(&plain, parent, Some("8000"))
+    };
+    assert_ne!(local, without_file(&rest, Some("81")));
+    rest["message_reference"]["guild_id"] = "8999".into();
+    assert_eq!(
+        author_revision_in_guild(&rest, None, Some("8000")),
+        without_file(&rest, None)
+    );
+}
+
+#[test]
+fn inline_selection_skips_repeated_attachment_ids() {
+    let png = json!({"id":"8500","filename":"test.png","size":42});
+    let mut raw = json!({"attachments":[png, {"id":"8500","filename":"unrelated.txt"}]});
+    assert!(image_candidate(&raw).is_none());
+    raw["attachments"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"8501","filename":"next.png","size":64}));
+    assert_eq!(image_candidate(&raw).unwrap().id, "8501");
 }
 
 #[tokio::test]

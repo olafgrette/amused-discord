@@ -1,5 +1,5 @@
 use super::*;
-use crate::{intake::author_revision, message::attachment};
+use crate::{intake::author_revision_in_guild, message::attachment};
 
 impl Discord {
     /// The policy may have changed since the receipt was recorded. Preserve
@@ -66,7 +66,8 @@ impl Discord {
                 },
             ));
         };
-        let revision = author_revision(&raw, body["reply_to"].as_str());
+        let revision =
+            author_revision_in_guild(&raw, body["reply_to"].as_str(), Some(&route.guild_id));
         if let Some(quoted) = body["reply_to"].as_str()
             && let Some(state) = journal
                 .parent_state(route, quoted)

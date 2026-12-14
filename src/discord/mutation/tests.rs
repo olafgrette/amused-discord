@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::Config;
+use crate::intake::author_revision;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;

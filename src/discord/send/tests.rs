@@ -1,5 +1,7 @@
 use super::*;
 use crate::config::Config;
+use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
+use crate::intake::author_revision;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,6 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+mod proactive;
 
 const SEND: &str = "13202c52-10e4-41f3-97bd-04b986837334";
 const CONTENT: &str = "Hello <@42> @everyone!";
@@ -45,6 +49,7 @@ struct Gate {
 
 struct State {
     channel_type: u64,
+    global_rate_limit_headers: bool,
     grant: u64,
     parent: Value,
     later: Value,
@@ -84,8 +89,11 @@ impl Fixture {
             owner_user_id = "84"
             private_phrases = ["withheld"]
             muse_skills_dir = "skills"
+            [guilds."80"]
+            proactive_channels = ["81"]
             [guilds."80".channels]
             "81" = "502975d7-ae79-4320-b154-5af11414b781"
+            "82" = "421f41dd-9c3c-46f7-a703-b689e052547c"
         "#,
         )
         .unwrap();
@@ -96,6 +104,7 @@ impl Fixture {
         ));
         let journal = Arc::new(Journal::open(&root.path().join("state")).unwrap());
         let state = Arc::new(Mutex::new(State {
+            global_rate_limit_headers: false,
             channel_type: 11,
             grant: READ_HISTORY | (1 << 38) | ATTACH_FILES,
             parent: message(PARENT, "84", "original question"),
@@ -210,7 +219,7 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
                 Some((200, json!({"permissions":state.grant.to_string()})))
             }
             "/channels/81/messages/100" => Some((200, state.parent.clone())),
-            HISTORY => {
+            HISTORY | "/channels/81/messages?limit=1" => {
                 state.scans += 1;
                 Some((200, state.later.clone()))
             }
@@ -240,8 +249,13 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
     }
     if let Some((status, body)) = response {
         let body = body.to_string();
+        let rate_limit = if status == 429 && state.lock().unwrap().global_rate_limit_headers {
+            "X-RateLimit-Global: true\r\nRetry-After: 60\r\n"
+        } else {
+            ""
+        };
         let headers = format!(
-            "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} fixture\r\n{rate_limit}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         // A timeout or cancellation test may already have closed the stream.
@@ -695,7 +709,7 @@ async fn receipt_requires_exact_own_identity_and_local_reply_even_for_blocked_te
             raw[field] = bad;
             assert!(
                 f.discord
-                    .confirm_post(&raw, f.route(), "42", PARENT, "nonce")
+                    .confirm_post(&raw, f.route(), "42", Some(PARENT), "nonce")
                     .is_none(),
                 "{field}"
             );
@@ -748,6 +762,79 @@ async fn gateway_delete_while_history_check_runs_prevents_dispatch() {
     release.send(()).unwrap();
     assert_eq!(first.await.unwrap(), refused("deleted"));
     assert!(f.state.lock().unwrap().posts.is_empty());
+}
+
+#[tokio::test]
+async fn a_global_limit_from_create_message_blocks_the_next_authenticated_read() {
+    for command in ["discord.send", "discord.post_proactive"] {
+        let f = Fixture::new().await;
+        let request = if command == "discord.send" {
+            f.admit(now_seconds());
+            args()
+        } else {
+            assert!(
+                f.journal
+                    .offer_proactive(f.route(), SEND, None, DEFAULT_COOLDOWN, now_seconds())
+                    .unwrap()
+            );
+            json!({"channel_id":"81", "opportunity_id":SEND, "text":CONTENT})
+        };
+        f.responses([Some((429, json!({"global":true,"retry_after":60})))]);
+        let result = f
+            .discord
+            .invoke_with_journal(Some(&f.journal), command, &request, Duration::from_secs(4))
+            .await;
+        assert_eq!(result, refused("unavailable"));
+        assert!(!f.discord.typing_allowed(&f.discord.config.routes["82"]));
+        let before = f.state.lock().unwrap().grants;
+        let read = f
+            .discord
+            .get(
+                "/channels/81/permissions/member/42",
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert!(matches!(read, Err(Failure::Unavailable)));
+        let state = f.state.lock().unwrap();
+        assert_eq!(state.grants, before);
+        assert_eq!(state.posts.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_global_429_blocks_sibling_reads_while_its_rejection_waits_for_sqlite() {
+    let f = Fixture::new().await;
+    f.admit(now_seconds());
+    f.state.lock().unwrap().global_rate_limit_headers = true;
+    f.responses([Some((429, json!({})))]);
+    let (seen, release) = f.gate("/channels/81/messages");
+    let send = f.spawn_send(Duration::from_secs(5));
+    seen.await.unwrap();
+
+    let mut db = rusqlite::Connection::open(f.root.path().join("state/journal.sqlite3")).unwrap();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.discord.global_limit_clear() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("global header must take effect before SQLite becomes writable");
+    let before = f.state.lock().unwrap().grants;
+    let read = f
+        .discord
+        .get(
+            "/channels/81/permissions/member/42",
+            Instant::now() + Duration::from_millis(100),
+        )
+        .await;
+    assert!(matches!(read, Err(Failure::Unavailable)));
+    assert_eq!(f.state.lock().unwrap().grants, before);
+    lock.commit().unwrap();
+    assert_eq!(send.await.unwrap(), refused("unavailable"));
 }
 
 #[tokio::test]

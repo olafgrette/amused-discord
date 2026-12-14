@@ -1,6 +1,6 @@
-use super::{Discord, Failure, REST_BYTES, Result, now_seconds, rate_limit_wait, read_json};
+use super::{Discord, Failure, REST_BYTES, Result, now_seconds, read_json};
 use crate::config::{Route, valid_id};
-use crate::intake::{author_revision, has_image};
+use crate::intake::{author_revision_in_guild, has_image};
 use crate::journal::Journal;
 use crate::message::project;
 use reqwest::StatusCode;
@@ -116,9 +116,12 @@ impl Post<'_> {
             raw["content"] = content;
         }
         let revision = if filtered {
-            format!("filtered:{}", author_revision(&raw, None))
+            format!(
+                "filtered:{}",
+                author_revision_in_guild(&raw, None, Some(&self.route.guild_id))
+            )
         } else {
-            author_revision(&raw, parent)
+            author_revision_in_guild(&raw, parent, Some(&self.route.guild_id))
         };
         // The v10 PATCH retains files by ID. Never reconstruct this list from
         // optional filenames, descriptions or shortened envelope metadata.
@@ -225,6 +228,9 @@ impl Post<'_> {
             if state != "posted" || Instant::now() >= deadline {
                 return Err(Failure::Unavailable);
             }
+            if !self.discord.global_limit_clear() {
+                continue; // The access recheck waits for the shared limit.
+            }
             let response = self
                 .discord
                 .client
@@ -247,7 +253,11 @@ impl Post<'_> {
                     self.record_deleted(&bot)?;
                     return Ok((bot, None));
                 }
-                StatusCode::TOO_MANY_REQUESTS => rate_limit_wait(response, deadline).await?,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    self.discord
+                        .wait_for_authenticated_retry(response, deadline)
+                        .await?
+                }
                 status => return Err(Failure::from_status(status)),
             }
         }
@@ -293,6 +303,9 @@ impl Post<'_> {
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable);
             }
+            if !self.discord.global_limit_clear() {
+                continue;
+            }
             *possible_write = true;
             let response = match request.send().await {
                 Ok(response) => response,
@@ -318,7 +331,9 @@ impl Post<'_> {
                 }
                 StatusCode::TOO_MANY_REQUESTS => {
                     *possible_write = false;
-                    rate_limit_wait(response, deadline).await?;
+                    self.discord
+                        .wait_for_authenticated_retry(response, deadline)
+                        .await?;
                 }
                 StatusCode::NOT_FOUND => {
                     *possible_write = false;

@@ -5,8 +5,12 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+mod scratchpad;
+
 enum Reply {
     Http(u16, Value),
+    Wire(&'static str),
+    GlobalLimitBody(oneshot::Receiver<()>),
     Disconnect,
     Stall,
 }
@@ -127,6 +131,18 @@ impl Peer {
                         conn.get_mut().write_all(response.as_bytes()).await.unwrap();
                     }
                     Reply::Disconnect => (),
+                    Reply::Wire(response) => {
+                        conn.get_mut().write_all(response.as_bytes()).await.unwrap();
+                    }
+                    Reply::GlobalLimitBody(release) => {
+                        let stream = conn.get_mut();
+                        stream.write_all(b"HTTP/1.1 429 Limited\r\nX-RateLimit-Scope: global\r\nConnection: close\r\n\r\n").await.unwrap();
+                        release.await.unwrap();
+                        stream
+                            .write_all(br#"{"global":true,"retry_after":0.05}"#)
+                            .await
+                            .unwrap();
+                    }
                     Reply::Stall => {
                         // The client must drop the in-flight request when its budget expires.
                         line.clear();
@@ -155,6 +171,120 @@ impl Peer {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_reads_wait_for_the_global_retry_body_within_their_own_deadline() {
+    let (release, gate) = oneshot::channel();
+    let peer = Peer::new(vec![
+        Step("GET /applications/@me".into(), Reply::GlobalLimitBody(gate)),
+        app(),
+        app(),
+    ])
+    .await;
+    let discord = &peer.discord;
+    let route = discord.route("82").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let first = discord.get("/applications/@me", deadline);
+    let second = async {
+        tokio::time::timeout_at(deadline, async {
+            while discord.typing_allowed(route) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let read = discord.get("/applications/@me", deadline);
+        tokio::pin!(read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut read)
+                .await
+                .is_err(),
+            "a feasible read must wait for the global delay"
+        );
+        let short = discord.get(
+            "/applications/@me",
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert!(matches!(short.await, Err(Failure::Unavailable)));
+        release.send(()).unwrap();
+        read.await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.unwrap()["id"], "470");
+    assert_eq!(second.unwrap()["id"], "470");
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_short_global_retry_from_the_json_body_fits_the_read_deadline() {
+    let path = "GET /applications/@me";
+    let peer = Peer::new(vec![
+        Step(path.into(), Reply::Wire("HTTP/1.1 429 Limited\r\nConnection: close\r\nX-RateLimit-Scope: global\r\n\r\n{\"global\":true,\"retry_after\":0.02}")),
+        app(),
+    ]).await;
+    let result = peer
+        .discord
+        .get("/applications/@me", Instant::now() + Duration::from_secs(2))
+        .await;
+    assert_eq!(result.unwrap()["id"], "470");
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_global_limit_on_preflight_get_suppresses_other_channels() {
+    for global in [true, false] {
+        let mut steps = vec![http(
+            "GET /applications/@me",
+            429,
+            json!({"retry_after":60,"global":global}),
+        )];
+        if !global {
+            steps.push(http(
+                "GET /channels/82/permissions/member/42",
+                200,
+                json!({"permissions":"0"}),
+            ));
+        }
+        let peer = Peer::new(steps).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            peer.discord.get("/applications/@me", deadline).await,
+            Err(Failure::Unavailable)
+        ));
+        let route = peer.discord.route("82").unwrap();
+        assert_eq!(peer.discord.typing_allowed(route), !global);
+        let other = peer
+            .discord
+            .get("/channels/82/permissions/member/42", deadline)
+            .await;
+        assert_eq!(other.is_ok(), !global);
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn typing_observes_the_json_scope_even_without_rate_limit_headers() {
+    for global in [false, true] {
+        let peer = Peer::new(vec![http(
+            "POST /channels/81/typing",
+            429,
+            json!({"global":global, "retry_after":60.0}),
+        )])
+        .await;
+        let discord = &peer.discord;
+        let first = discord.route("81").unwrap();
+        let other = discord.route("82").unwrap();
+        assert!(matches!(
+            discord
+                .post_typing(first, Instant::now() + Duration::from_secs(2))
+                .await,
+            Err(Failure::Unavailable)
+        ));
+        assert!(!discord.typing_allowed(first));
+        assert_eq!(discord.typing_allowed(other), !global);
+        peer.finish().await;
     }
 }
 

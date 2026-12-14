@@ -1,5 +1,6 @@
 //! Project live Discord messages before handing them to the delivery journal.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,8 +48,20 @@ fn edit_time(value: &Value) -> Option<String> {
 /// Digest the unshortened author fields from a complete Gateway or REST
 /// message. `reply_to` is its verified, channel-local relation from projection.
 pub fn author_revision(raw: &Value, reply_to: Option<&str>) -> String {
+    author_revision_in_guild(raw, reply_to, raw["guild_id"].as_str())
+}
+
+// REST message objects can omit guild_id. Use the authorized route for the
+// same component inventory that projection and explicit attachment fetch use.
+pub(crate) fn author_revision_in_guild(
+    raw: &Value,
+    reply_to: Option<&str>,
+    guild: Option<&str>,
+) -> String {
+    let component_files = crate::uploads::component_uploads(raw, guild);
     let attachments: Vec<_> = items(&raw["attachments"])
         .iter()
+        .chain(&component_files)
         .map(|a| {
             (
                 a["id"].as_str(),
@@ -133,9 +146,14 @@ pub(crate) struct ImageCandidate<'a> {
 
 /// Select from the source before filtering optional strings or truncating descriptors.
 pub(crate) fn image_candidate(raw: &Value) -> Option<ImageCandidate<'_>> {
+    let attachments = items(&raw["attachments"]);
+    let mut counts = HashMap::new();
+    for id in attachments.iter().filter_map(|a| a["id"].as_str()) {
+        *counts.entry(id).or_insert(0_usize) += 1;
+    }
     let mut first = None;
-    for attachment in items(&raw["attachments"]) {
-        let Some(id) = id(&attachment["id"]) else {
+    for attachment in attachments {
+        let Some(id) = id(&attachment["id"]).filter(|key| counts.get(key) == Some(&1)) else {
             continue;
         };
         let size = match (image_kind(attachment), attachment["size"].as_u64()) {
@@ -245,7 +263,10 @@ impl Intake<'_> {
         raw: &Value,
         state: &str,
     ) -> Result<()> {
-        let revision = format!("{state}:{}", author_revision(raw, None));
+        let revision = format!(
+            "{state}:{}",
+            author_revision_in_guild(raw, None, Some(&self.route.guild_id))
+        );
         self.minimal(
             message_id,
             author,
@@ -277,8 +298,10 @@ impl Intake<'_> {
             };
             eprintln!("Discord message {message_id} {state}");
             if update {
-                self.invalidate(message_id, author, raw, state)?;
-            } else if state == "filtered" && author == Some(self.bot_id) {
+                return self.invalidate(message_id, author, raw, state);
+            }
+            self.withdraw_notes(raw, message_id)?;
+            if state == "filtered" && author == Some(self.bot_id) {
                 // A blocked caption cannot hide positive evidence of a POST.
                 // Verify the Discord identity and reference with the usual projection.
                 let mut identity = raw.clone();
@@ -289,19 +312,33 @@ impl Intake<'_> {
                     let receipt = json!({"event":"posted", "context_state":"filtered",
                         "guild_id":self.route.guild_id, "channel_id":self.route.channel_id, "message_id":message_id,
                         "author_id":self.bot_id, "reply_to":verified["reply_to"]});
-                    self.record_post(raw, &receipt)?;
+                    return self.record_post(raw, &receipt);
                 }
+            }
+            if self.config.proactive_enabled(&self.route.channel_id) {
+                self.journal
+                    .observe_withheld_create(self.route, Some(message_id), self.now)?;
             }
             return Ok(());
         };
         if !update && body["event"] == "posted" {
             return self.record_post(raw, &body);
         }
-        let revision = author_revision(raw, body["reply_to"].as_str());
+        let revision =
+            author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&self.route.guild_id));
         if update {
             body["event"] = "update".into();
         }
         self.journal.enqueue(self.route, &revision, &body, self.now)
+    }
+
+    fn withdraw_notes(&self, raw: &Value, message_id: &str) -> Result<()> {
+        self.journal.withdraw_scratchpad_message(
+            self.route,
+            message_id,
+            raw["edited_timestamp"].as_str(),
+            self.now,
+        )
     }
 
     fn record_post(&self, raw: &Value, body: &Value) -> Result<()> {
@@ -309,11 +346,17 @@ impl Intake<'_> {
 
         let send_id = raw["nonce"]
             .as_str()
-            .filter(|nonce| nonce.len() == 22)
+            // Projection can omit contradictory bot and reference fields,
+            // especially when only a filtered identity survives.
+            .filter(|nonce| {
+                nonce.len() == 22
+                    && Discord::is_own_post(raw, self.route, self.bot_id, body["reply_to"].as_str())
+            })
             .and_then(|nonce| URL_SAFE_NO_PAD.decode(nonce).ok())
             .and_then(|bytes| uuid::Uuid::from_slice(&bytes).ok())
             .map(|uuid| uuid.to_string());
-        let revision = author_revision(raw, body["reply_to"].as_str());
+        let revision =
+            author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&self.route.guild_id));
         self.journal
             .record_post(self.route, &revision, body, send_id.as_deref(), self.now)?;
         Ok(())
@@ -337,7 +380,7 @@ impl Intake<'_> {
                 .is_none_or(|g| g == &self.route.guild_id)
         {
             if !raw["webhook_id"].is_null() {
-                return Ok(());
+                return self.withdraw_notes(&raw, message_id);
             }
             return self.message(&raw, message_id, true);
         }
@@ -360,10 +403,7 @@ pub async fn run(
         else {
             continue;
         };
-        if raw["guild_id"] != route.guild_id
-            || !raw["webhook_id"].is_null()
-            || !valid_id(&dispatch.bot_id)
-        {
+        if raw["guild_id"] != route.guild_id || !valid_id(&dispatch.bot_id) {
             continue;
         }
         let intake = Intake {
@@ -377,13 +417,29 @@ pub async fn run(
                 .as_secs()
                 .try_into()?,
         };
+        let message_id = id(&raw["id"]);
+        let webhook = !raw["webhook_id"].is_null();
+        if dispatch.kind == "MESSAGE_CREATE"
+            && (webhook || message_id.is_none())
+            && config.proactive_enabled(&route.channel_id)
+        {
+            journal.observe_withheld_create(route, message_id, intake.now)?;
+        }
+        if webhook {
+            if matches!(dispatch.kind.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
+                && let Some(message_id) = message_id
+            {
+                intake.withdraw_notes(raw, message_id)?;
+            }
+            continue;
+        }
         if dispatch.kind == "MESSAGE_DELETE_BULK" {
             for message_id in items(&raw["ids"]).iter().filter_map(id) {
                 intake.delete(message_id)?;
             }
             continue;
         }
-        let Some(message_id) = id(&raw["id"]) else {
+        let Some(message_id) = message_id else {
             continue;
         };
         match dispatch.kind.as_str() {
