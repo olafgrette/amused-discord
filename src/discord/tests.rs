@@ -1,10 +1,11 @@
 use super::*;
 use std::collections::VecDeque;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+mod avatar;
 mod scratchpad;
 
 enum Reply {
@@ -119,6 +120,11 @@ impl Peer {
                 assert!(auth);
                 if expected.0.starts_with("PUT ") {
                     assert_eq!(length.as_deref(), Some("0"), "reaction PUT body length");
+                }
+                if expected.0 == "PATCH /users/@me" {
+                    let mut bytes = vec![0; length.unwrap().parse().unwrap()];
+                    conn.read_exact(&mut bytes).await.unwrap();
+                    avatar::verify_patch(&bytes);
                 }
                 match expected.1 {
                     Reply::Http(status, value) => {

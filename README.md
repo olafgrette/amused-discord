@@ -9,6 +9,7 @@ AMuseD provider for Discord. It delivers live messages and images to a dedicated
 | `discord.fetch_attachment` | `channel_id`, `message_id`, optional `attachment_id` | Copies an upload from a visible message into the Muse VM. A confirmed result includes the VM-relative path, byte count and SHA-256. Omit the attachment ID for one result per upload. |
 | `discord.post` | `channel_id`, `send_id`, optional `reply_to`, `context_message_ids`, `text` and `source.vm_path` | Posts text, one PNG or JPEG, or both. Only explicit citations request freshness checks. Only `reply_to` displays a reply arrow. |
 | `discord.send` | Same fields, with `context_message_ids` or `reply_to` required | Compatibility command. The reply parent is always a citation and must appear in any supplied list. |
+| `discord.set_avatar` | `change_id`, `source.vm_path` | Sets the authenticated bot’s global profile picture. Returns `state: updated`, `change_id`, `bot_id` and `avatar_hash`. |
 | `discord.edit` | `channel_id`, `message_id`, `text` | Updates a recorded bot post and preserves its attachments. |
 | `discord.delete` | `channel_id`, `message_id` | Removes a recorded bot post. A repeat confirms its deletion. |
 | `discord.react` | `channel_id`, `message_id`, `emoji` | Adds one reaction as the bot. A confirmed Discord response returns `state: reacted`. |
@@ -27,6 +28,18 @@ When a draft depends on live input, include 1–50 distinct admitted message IDs
 Scratchpads carry decisions, open questions and notes across Muse chat compaction and provider restarts. For example, after replying to a human's release decision, Muse can save a one-line note citing that message. By default the note belongs to the channel. A note about the source author can be scoped to that person within the same channel. Unpinned notes expire after seven days. Pinning keeps a note until it is resolved or its source is withdrawn.
 
 On a later live human message, the provider can attach up to four relevant notes to the same side chat. It checks that the cited Discord messages are still readable and match the saved revisions. A source edit, deletion or filter can withdraw a pinned note too. A different channel, thread, guild or side-chat binding has its own scratchpad.
+
+### Bot avatar
+
+Use `discord.set_avatar` only with explicit owner approval for a public, account-wide change. The broker gives the provider no verified caller chat ID. Restrict command access to trusted callers. The skill tells the agent when to act, and the provider keeps the bot token private.
+
+Choose a fresh UUID. Stage one still PNG or JPEG (up to 10 MiB and 16 megapixels) directly under `workspace/amused-discord/outbox/avatar/<lowercase-hyphenated-uuid>/` in the VM. Pass the relative path and the same UUID.
+
+```json
+{"change_id":"7e088f4e-c597-4004-948e-e74d4da599b6","source":{"vm_path":"workspace/amused-discord/outbox/avatar/7e088f4e-c597-4004-948e-e74d4da599b6/portrait.png"}}
+```
+
+If the call times out, retry with the identical arguments. Keep the file unchanged until the outcome is known. Once a write is reserved, the provider retains the result for seven days and can replay it after restart without uploading again. An `unknown` result means Discord may have applied the change. Check the bot’s profile before deciding on any new change. Stop on `rate_limited`. Never reuse a UUID for a different picture.
 
 ### Channel policy and migration
 

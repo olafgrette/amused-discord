@@ -22,7 +22,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 from uuid import UUID
-from base64 import b64decode, urlsafe_b64encode
+from base64 import b64decode, b64encode, urlsafe_b64encode
 import zlib
 
 from amused.broker import serve_local
@@ -35,7 +35,7 @@ from websockets.exceptions import ConnectionClosed
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"discord.list_channels", "discord.read", "discord.fetch_attachment", "discord.react",
             "discord.send", "discord.edit", "discord.delete", "discord.post",
-            "discord.scratchpad"}
+            "discord.scratchpad", "discord.set_avatar"}
 SESSIONS = {
     "8100": "502975d7-ae79-4320-b154-5af11414b775",
     "8101": "397b44dc-8994-4bb1-83c6-e090e25dea13",
@@ -77,6 +77,10 @@ class DiscordPeer:
         self.messages = {}
         self.before_fetch = {}
         self.bot_id = "42"
+        self.current_user = {"id": self.bot_id, "bot": True}
+        self.avatar_hash = "89abcdef0123456789abcdef01234567"
+        self.avatar_patches = []
+        self.lose_avatar_response = False
         self.posts = []
         self.post_payloads = []
         self.typing_pulses = []
@@ -191,6 +195,22 @@ class DiscordPeer:
             response_headers = f"Retry-After: {delay}\r\nX-RateLimit-Scope: {scope}\r\n"
             if scope == "global":
                 response_headers += "X-RateLimit-Global: true\r\n"
+        elif path == "/users/@me":
+            if fields.get("authorization") != "Bot offline.fixture":
+                status = 401
+            elif method == "GET":
+                body = self.current_user
+            elif method == "PATCH" and fields.get("content-type", "").split(";")[0] == "application/json":
+                self.avatar_patches.append(payload)
+                self.current_user["avatar"] = self.avatar_hash
+                if self.lose_avatar_response:
+                    self.lose_avatar_response = False
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+                body = dict(self.current_user, username="fixture")
+            else:
+                status = 400
         elif path == "/applications/@me":
             if self.access_gate:
                 entered, release = self.access_gate
@@ -350,6 +370,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_scratchpad(self):
         await self.run_fixture(case="scratchpad")
+
+    async def test_set_avatar_and_recover(self):
+        await self.run_fixture(case="avatar")
 
     async def test_channel_activity_typing(self):
         await self.run_fixture(case="activity")
@@ -551,6 +574,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                      {"reply_to": "string", "context_message_ids": "array",
                                       "text": "string", "source": "object"})
                 self.assertEqual(host.providers.commands()["discord.read"]["optional"]["send_id"]["type"], "string")
+                spec = host.providers.commands()["discord.set_avatar"]
+                self.assertEqual({k: v["type"] for k, v in spec["required"].items()},
+                                 {"change_id": "string", "source": "object"})
+                self.assertEqual(spec["optional"], {})
                 spec = host.providers.commands()["discord.scratchpad"]
                 self.assertEqual({k: v["type"] for k, v in spec["required"].items()},
                                  dict.fromkeys(["channel_id", "reply_to", "send_id", "note_id", "action"], "string"))
@@ -703,6 +730,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 return
             if case == "post":
                 await self.exercise_post(process, broker, peer, chats, invoke, vm_files, vm_reads, root)
+                return
+            if case == "avatar":
+                await self.exercise_avatar(process, broker, peer, invoke, vm_files, vm_reads)
                 return
             if case == "peers":
                 async with process() as (ws, _), broker(wait_for_gate=False):
@@ -1467,6 +1497,105 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("is_agent_trigger", echo)
         self.assertNotIn("is_direct_address", echo)
         return echo
+
+    async def exercise_avatar(self, process, broker, peer, invoke, vm_files, vm_reads):
+        outbox = "workspace/amused-discord/outbox"
+
+        def change(index, template="{folder}/portrait.png"):
+            change_id = f"abcd0000-1234-4321-8765-{index:012d}"
+            path = template.format(folder=f"{outbox}/avatar/{change_id}", uuid=change_id, upper=change_id.upper())
+            return {"change_id": change_id, "source": {"vm_path": path}}
+
+        invalid = {"state": "refused", "reason": "invalid"}
+        get_user, patch_user = ("GET", "/users/@me"), ("PATCH", "/users/@me")
+        updated, lost = change(1), change(2)
+        receipt = {"state": "updated", "change_id": updated["change_id"],
+                   "bot_id": peer.bot_id, "avatar_hash": peer.avatar_hash}
+        unknown = {"state": "unknown", "change_id": lost["change_id"]}
+        patch_body = {"avatar": "data:image/png;base64," + b64encode(test_png()).decode("ascii")}
+
+        async with process(), broker(wait_for_gate=False):
+            extra = change(14)
+            extra["source"]["url"] = "extra"
+            for malformed in (
+                {"source": change(10)["source"]}, {"change_id": change(11)["change_id"]},
+                {"change_id": "invalid-uuid", "source": {"vm_path": f"{outbox}/avatar/invalid-uuid/portrait.png"}},
+                change(12) | {"channel_id": "8100"}, change(13) | {"source": {}}, extra,
+                change(15) | {"source": change(15)["source"]["vm_path"]},
+            ):
+                with self.subTest(malformed=malformed):
+                    self.assertEqual(await invoke("set_avatar", **malformed), invalid)
+            for index, template in enumerate((
+                "/{folder}/portrait.png", outbox + "/8100/{uuid}/portrait.png", updated["source"]["vm_path"],
+                outbox + "/avatar/{upper}/portrait.png", "{folder}/", "{folder}/../portrait.png", "{folder}/nested/x",
+            ), start=20):
+                args = change(index, template)
+                with self.subTest(path=args["source"]["vm_path"]):
+                    self.assertEqual(await invoke("set_avatar", **args), invalid)
+            self.assertEqual(vm_reads, [])
+
+            unsafe = change(30)
+            unsafe_path = unsafe["source"]["vm_path"]
+            vm_files[unsafe_path] = test_png()[:-1]
+            self.assertEqual(await invoke("set_avatar", **unsafe), invalid)
+            self.assertEqual(vm_reads, [unsafe_path])
+
+            for index, identity in enumerate(({"id": peer.bot_id, "bot": False}, {"id": "invalid", "bot": True})):
+                with self.subTest(identity=identity):
+                    peer.current_user = identity
+                    args = change(40 + index)
+                    vm_files[args["source"]["vm_path"]] = test_png()
+                    first = len(peer.requests)
+                    self.assertEqual((await invoke("set_avatar", **args))["state"], "refused")
+                    self.assertIn(get_user, peer.requests[first:])
+            self.assertNotIn(patch_user, peer.requests)
+
+            peer.current_user = {"id": peer.bot_id, "bot": True}
+            updated_path = updated["source"]["vm_path"]
+            vm_files[updated_path] = test_png(comment=b"private-fixture avatar metadata")
+            first = len(peer.requests)
+            self.assertEqual(await invoke("set_avatar", **updated), receipt)
+            calls = peer.requests[first:]
+            self.assertIn(patch_user, calls)
+            self.assertIn(get_user, calls[:calls.index(patch_user)])
+            self.assertEqual(peer.avatar_patches, [patch_body])
+            self.assertEqual(vm_reads.count(updated_path), 1)
+            del vm_files[updated_path]
+
+            lost_path = lost["source"]["vm_path"]
+            vm_files[lost_path] = test_png(pixels=b"\x00\x00\xff\xff\xff\xff")
+            lost_body = {"avatar": "data:image/png;base64," + b64encode(vm_files[lost_path]).decode("ascii")}
+            peer.avatar_hash = "0123456789abcdef0123456789abcdef"
+            peer.lose_avatar_response = True
+            self.assertEqual(await invoke("set_avatar", **lost), unknown)
+            self.assertEqual(peer.avatar_patches, [patch_body, lost_body])
+            self.assertEqual(vm_reads.count(lost_path), 1)
+            del vm_files[lost_path]
+            reads = vm_reads.copy()
+
+            async def replay():
+                self.assertEqual(await invoke("set_avatar", **updated), receipt)
+                self.assertEqual(await invoke("set_avatar", **lost), unknown)
+                self.assertEqual(vm_reads, reads)
+                self.assertEqual(peer.requests.count(patch_user), 2)
+
+            await replay()
+
+        async with process(), broker(wait_for_gate=False):
+            await replay()
+            for index, bad_hash in enumerate(("0123456789ABCDEF" * 2, "a" * 31)):
+                with self.subTest(avatar_hash=bad_hash):
+                    args = change(50 + index)
+                    vm_files[args["source"]["vm_path"]] = test_png()
+                    peer.current_user = {"id": peer.bot_id, "bot": True}
+                    peer.avatar_hash = bad_hash
+                    patches = len(peer.avatar_patches)
+                    self.assertEqual(await invoke("set_avatar", **args),
+                                     {"state": "unknown", "change_id": args["change_id"]})
+                    self.assertEqual(len(peer.avatar_patches), patches + 1)
+
+        self.assertFalse(any(method == "POST" for method, _ in peer.requests))
+        self.assertEqual(peer.posts, [])
 
     async def exercise_post(self, process, broker, peer, chats, invoke, vm_files, vm_reads, root):
         standalone = dict(channel_id="8100", send_id=str(UUID(int=901)), text="The build is ready.")

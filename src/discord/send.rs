@@ -1,29 +1,26 @@
 //! Create Message. Only the owner of a durable reservation may read the VM or POST.
 
+use super::outbox::{IMAGE_STAGING, Source};
 use super::{
     Discord, Failure, REST_BYTES, Result, Route, StatusCode, now_seconds, project, read_json,
     valid_id, wait_for_retry,
 };
-use crate::config::valid_vm_path;
 use crate::intake::author_revision_in_guild;
 use crate::journal::{ExpectedFile, Journal, MAX_CONTEXT, PostDispatch, StagedUpload};
-use crate::media::{ImageError, PreparedImage};
-use crate::vm_source::{InvalidImageSource, VmSource};
+use crate::media::PreparedImage;
+use crate::vm_source::VmSource;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 const MAX_SUBSEQUENT: usize = 50;
-// Each permit covers the source download, validation, and clean upload bytes
-// until the last POST completes, including a Discord rate-limit wait.
-static IMAGE_STAGING: Semaphore = Semaphore::const_new(2);
 
 type SendResult<T> = std::result::Result<T, Value>;
 
@@ -39,23 +36,6 @@ struct SendArgs<'a> {
     text: &'a str,
     #[serde(borrow)]
     source: Option<Source<'a>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Source<'a> {
-    vm_path: &'a str,
-}
-
-impl Source<'_> {
-    fn in_scope(&self, channel: &str, outbox: &str) -> bool {
-        let prefix = format!("workspace/amused-discord/outbox/{channel}/{outbox}/");
-        valid_vm_path(self.vm_path)
-            && self
-                .vm_path
-                .strip_prefix(&prefix)
-                .is_some_and(|name| !name.contains('/'))
-    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -508,19 +488,10 @@ impl Discord {
             let revisions = self
                 .fresh_context(attempt.journal, route, sources, &access.bot, deadline)
                 .await?;
-            let bytes = vm.read(source.vm_path, deadline).await.map_err(|error| {
-                if error.is::<InvalidImageSource>() {
-                    Failure::Invalid.response()
-                } else {
-                    Failure::Unavailable.response()
-                }
-            })?;
-            let image = crate::media::prepare(bytes, false)
+            let image = source
+                .prepare(vm, deadline)
                 .await
-                .map_err(|error| match error {
-                    ImageError::DownloadFailed => Failure::Unavailable.response(),
-                    ImageError::Unsupported | ImageError::TooLarge => Failure::Invalid.response(),
-                })?;
+                .map_err(|e| e.response())?;
             let filename = match image.mime {
                 "image/png" => "image.png",
                 "image/jpeg" => "image.jpg",

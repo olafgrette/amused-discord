@@ -16,7 +16,7 @@ const MISSING_RETRY_AFTER: Duration = Duration::from_secs(7);
 pub(super) struct TypingLimits {
     global: Bucket,
     global_delay_resolved: watch::Sender<()>,
-    channels: HashMap<String, Bucket>,
+    endpoints: HashMap<String, Bucket>,
 }
 
 #[derive(Default)]
@@ -51,29 +51,23 @@ impl Cooldown {
 }
 
 impl TypingLimits {
-    fn allowed(&self, channel: &str, now: Instant) -> bool {
+    fn allowed(&self, key: &str, now: Instant) -> bool {
         std::iter::once(&self.global)
-            .chain(self.channels.get(channel))
+            .chain(self.endpoints.get(key))
             .all(|bucket| bucket.remaining(now) == Some(Duration::ZERO))
     }
 
-    fn bucket(&mut self, typing_channel: Option<&str>, global: bool) -> Option<&mut Bucket> {
+    fn bucket(&mut self, key: Option<&str>, global: bool) -> Option<&mut Bucket> {
         if global {
             Some(&mut self.global)
         } else {
-            // Only configured channels reach POST /typing.
-            typing_channel.map(|channel| self.channels.entry(channel.to_owned()).or_default())
+            // Keys are bounded by configured typing channels and the avatar endpoint.
+            key.map(|key| self.endpoints.entry(key.to_owned()).or_default())
         }
     }
 
-    fn record(
-        &mut self,
-        typing_channel: Option<&str>,
-        global: bool,
-        since: Instant,
-        delay: Duration,
-    ) {
-        let Some(bucket) = self.bucket(typing_channel, global) else {
+    fn record(&mut self, key: Option<&str>, global: bool, since: Instant, delay: Duration) {
+        let Some(bucket) = self.bucket(key, global) else {
             return;
         };
         let now = Instant::now();
@@ -94,7 +88,7 @@ impl TypingLimits {
 // a valid short duration must remain usable within the original deadline.
 struct ReadingDelay<'a> {
     limits: &'a Mutex<TypingLimits>,
-    channel: Option<&'a str>,
+    key: Option<&'a str>,
     header_global: bool,
     since: Instant,
     resolved: Option<(bool, Duration)>,
@@ -103,13 +97,13 @@ struct ReadingDelay<'a> {
 impl Drop for ReadingDelay<'_> {
     fn drop(&mut self) {
         let mut limits = self.limits.lock().unwrap();
-        if let Some(bucket) = limits.bucket(self.channel, self.header_global) {
+        if let Some(bucket) = limits.bucket(self.key, self.header_global) {
             bucket.reading_delay -= 1;
         }
         let (global, delay) = self
             .resolved
             .unwrap_or((self.header_global, MISSING_RETRY_AFTER));
-        limits.record(self.channel, global, self.since, delay);
+        limits.record(self.key, global, self.since, delay);
         if self.header_global && limits.global.reading_delay == 0 {
             limits.global_delay_resolved.send_replace(());
         }
@@ -160,10 +154,14 @@ impl Discord {
     }
 
     pub(super) fn typing_allowed(&self, route: &Route) -> bool {
+        self.endpoint_allowed(&route.channel_id)
+    }
+
+    pub(super) fn endpoint_allowed(&self, key: &str) -> bool {
         self.typing_limits
             .lock()
             .unwrap()
-            .allowed(&route.channel_id, Instant::now())
+            .allowed(key, Instant::now())
     }
 
     pub(super) async fn post_typing(&self, route: &Route, deadline: Instant) -> Result<()> {
@@ -192,11 +190,10 @@ impl Discord {
         }
     }
 
-    // A GET can announce a bot-wide limit during any stage of typing
-    // preflight. Only a rate limit on POST /typing belongs to its channel.
+    // A global limit supersedes any supplied endpoint key.
     pub(super) fn observe_rate_limit<'a>(
         &'a self,
-        typing_channel: Option<&'a str>,
+        key: Option<&'a str>,
         response: Response,
         deadline: Instant,
     ) -> impl Future<Output = Result<Duration>> + 'a {
@@ -215,20 +212,15 @@ impl Discord {
             self.typing_limits
                 .lock()
                 .unwrap()
-                .record(typing_channel, global, since, delay);
+                .record(key, global, since, delay);
             None
         } else {
-            if let Some(bucket) = self
-                .typing_limits
-                .lock()
-                .unwrap()
-                .bucket(typing_channel, global)
-            {
+            if let Some(bucket) = self.typing_limits.lock().unwrap().bucket(key, global) {
                 bucket.reading_delay += 1;
             }
             Some(ReadingDelay {
                 limits: &self.typing_limits,
-                channel: typing_channel,
+                key,
                 header_global: global,
                 since,
                 resolved: None,
@@ -248,12 +240,10 @@ impl Discord {
                 if let Some(pending) = &mut pending {
                     pending.resolved = Some((global, effective));
                 } else {
-                    self.typing_limits.lock().unwrap().record(
-                        typing_channel,
-                        global,
-                        since,
-                        effective,
-                    );
+                    self.typing_limits
+                        .lock()
+                        .unwrap()
+                        .record(key, global, since, effective);
                 }
                 return delay
                     .map(|d| d.saturating_sub(since.elapsed()))

@@ -177,6 +177,22 @@ fn catalog() -> ProviderDescription {
             "Reply to and cite this admitted message in the destination channel.",
         ),
     );
+    let mut avatar = CommandSpec::new(
+        "Change the bot's global avatar only with explicit owner approval. Retry with the identical UUID and path. Returns the bot ID and avatar hash on success.",
+    );
+    avatar.required = BTreeMap::from([
+        (
+            "change_id".into(),
+            ParamSpec::new("string", "Unique UUID for this avatar change."),
+        ),
+        (
+            "source".into(),
+            ParamSpec::new(
+                "object",
+                "Still PNG or JPEG vm_path under workspace/amused-discord/outbox/avatar/<canonical change UUID>/.",
+            ),
+        ),
+    ]);
     let mut edit =
         CommandSpec::new("Edit the text of a recorded bot post and preserve its attachments.");
     edit.required = BTreeMap::from([
@@ -225,6 +241,7 @@ fn catalog() -> ProviderDescription {
         &mut scratchpad,
         &mut send,
         &mut post,
+        &mut avatar,
         &mut edit,
         &mut delete,
         &mut fetch,
@@ -239,6 +256,7 @@ fn catalog() -> ProviderDescription {
             ("discord.scratchpad".into(), scratchpad),
             ("discord.send".into(), send),
             ("discord.post".into(), post),
+            ("discord.set_avatar".into(), avatar),
             ("discord.edit".into(), edit),
             ("discord.delete".into(), delete),
             ("discord.fetch_attachment".into(), fetch),
@@ -461,13 +479,14 @@ async fn send_envelope(
         .ok_or(Delivery::Unknown)
 }
 
-const COMMAND_NAMES: [&str; 9] = [
+const COMMAND_NAMES: [&str; 10] = [
     "discord.list_channels",
     "discord.read",
     "discord.react",
     "discord.scratchpad",
     "discord.send",
     "discord.post",
+    "discord.set_avatar",
     "discord.edit",
     "discord.delete",
     "discord.fetch_attachment",

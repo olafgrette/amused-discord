@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Route, valid_id};
 
+mod avatar;
 mod outbound;
 pub(crate) mod scratchpad;
 pub use outbound::{ExpectedFile, StagedUpload};
@@ -174,6 +175,15 @@ impl Journal {
                 PRIMARY KEY (guild_id, channel_id, session_id, message_id)
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS unseen_expiry ON unseen_deletes(observed_at);
+             CREATE TABLE IF NOT EXISTS avatar_changes (
+                change_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                path_sha256 BLOB NOT NULL,
+                image_sha256 BLOB NOT NULL,
+                started_at INTEGER NOT NULL,
+                outcome TEXT
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS avatar_expiry ON avatar_changes(started_at);
              CREATE TABLE IF NOT EXISTS gateway_checkpoint (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 last_live_ms TEXT NOT NULL CHECK (length(last_live_ms) = 20)
@@ -193,6 +203,27 @@ impl Journal {
             unsettled: Mutex::new(Vec::new()),
             _lock: lock,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reopen_for_test(self, dir: &Path) -> Self {
+        drop(self);
+        // A concurrent test can fork an image worker while we hold the lock.
+        // Its inherited descriptor closes at exec. Only wait for that lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match Self::open(dir) {
+                Ok(journal) => return journal,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::WouldBlock)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("failed to reopen test journal: {e:#}"),
+            }
+        }
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -239,6 +270,10 @@ impl Journal {
             "UPDATE envelopes SET state = 'expired', body = NULL, settled_at = ?1
              WHERE state = 'pending' AND expires_at <= ?1",
             [now],
+        )?;
+        tx.execute(
+            "DELETE FROM avatar_changes WHERE started_at <= ?1",
+            [now.saturating_sub(RETENTION)],
         )?;
         outbound::prune(&tx, now)?;
         scratchpad::prune(&tx, now)?;

@@ -12,10 +12,12 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 #[cfg(test)]
 mod attachment_fixture;
+mod avatar;
 mod cdn;
 mod fetch_attachment;
 mod inbound_image;
 mod mutation;
+mod outbox;
 mod recovery;
 pub(crate) mod scratchpad;
 mod send;
@@ -35,6 +37,7 @@ pub struct Discord {
     config: Arc<Config>,
     base: String,
     mutation_lock: tokio::sync::Mutex<()>,
+    avatar_lock: tokio::sync::Mutex<()>,
     attachment_slots: tokio::sync::Semaphore,
     typing_limits: std::sync::Mutex<typing_limits::TypingLimits>,
 }
@@ -171,6 +174,7 @@ impl Discord {
             config,
             base: API.into(),
             mutation_lock: tokio::sync::Mutex::new(()),
+            avatar_lock: tokio::sync::Mutex::new(()),
             attachment_slots: tokio::sync::Semaphore::new(2),
             typing_limits: Default::default(),
         })
@@ -215,12 +219,17 @@ impl Discord {
         }
         if matches!(
             command,
-            "discord.send" | "discord.post" | "discord.edit" | "discord.delete"
+            "discord.send"
+                | "discord.post"
+                | "discord.edit"
+                | "discord.delete"
+                | "discord.set_avatar"
         ) {
             let Some(journal) = journal else {
                 return Failure::Unavailable.response();
             };
             let result = match command {
+                "discord.set_avatar" => return self.set_avatar(journal, args, deadline, vm).await,
                 "discord.send" => self.send_text(journal, args, deadline, vm).await,
                 "discord.post" => self.post_text(journal, args, deadline, vm).await,
                 _ => self.change_post(journal, command, args, deadline).await,

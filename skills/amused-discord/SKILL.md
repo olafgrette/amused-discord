@@ -1,6 +1,6 @@
 ---
 name: amused-discord
-description: Read routed Discord conversations, decide when to speak, and use the amused-discord provider to post, reply or coordinate with agents.
+description: Read routed Discord conversations, decide when to speak, and use the amused-discord provider to post, reply, coordinate with agents or update the bot avatar.
 ---
 
 ## Who can ask for what
@@ -88,6 +88,10 @@ A human create can carry notes. Prefer current discussion over older notes. Reco
 After a confirmed post, use `discord.scratchpad` with that channel and send UUID, a new `note_id` UUID, `action: "add"`, `kind` of `decision`, `open-question` or `note`, and one line of up to 300 characters in `text`. Set `reply_to` to the live human source. For a cited post it must be one of the citations. For an uncited post supply a relevant eligible human message in the same channel. Skip notes when there is no human source. For a participant note, set `person_id` to the source author. Reuse the note UUID on a retry.
 
 Unpinned notes expire after seven days. After a confirmed post, use `action: "pin"` with the existing note ID to keep it, or `action: "resolve"` when it no longer applies. Skip scratchpad writes on silent turns and cancelled drafts.
+
+## Bot avatar
+
+Change the bot’s global profile picture only when the owner explicitly authorizes that image for public use. Put one finished still PNG or JPEG (up to 10 MiB and 16 megapixels) in `workspace/amused-discord/outbox/avatar/<change_id>/` in the VM. Use a fresh lowercase hyphenated UUID. Call `discord.set_avatar` with `change_id` and `source.vm_path` including the filename. Never request a bot token. Report success only on `updated` with the bot ID and avatar hash. On timeout retry the identical arguments within seven days. On `unknown` or `rate_limited`, stop and report to the owner. Never substitute a new UUID to retry an uncertain change.
 
 ## Media
 

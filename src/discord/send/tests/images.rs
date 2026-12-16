@@ -1,5 +1,5 @@
 use super::*;
-use crate::vm_source::AttachmentUploadError;
+use crate::vm_source::{AttachmentUploadError, InvalidImageSource};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VM_PATH: &str = "workspace/amused-discord/outbox/81/100/private draft 世界";
