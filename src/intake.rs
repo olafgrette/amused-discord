@@ -32,17 +32,34 @@ fn poll_media(value: &Value) -> (Option<&str>, Option<&str>, Option<&str>) {
     )
 }
 
-fn edit_time(value: &Value) -> Option<String> {
-    let s = value.as_str()?;
-    let Ok(mut time) = s.parse::<Datetime>() else {
-        return Some(s.to_owned());
-    };
+fn parse_edit(s: &str) -> Option<Datetime> {
+    let mut time = s.parse::<Datetime>().ok()?;
     // Discord uses UTC. Its REST and Gateway spellings may differ in the
     // zero offset or the number of trailing zeros in a fractional second.
     if time.offset == Some(Offset::Custom { minutes: 0 }) {
         time.offset = Some(Offset::Z);
     }
-    Some(time.to_string())
+    Some(time)
+}
+
+fn edit_time(value: &Value) -> Option<String> {
+    let s = value.as_str()?;
+    Some(parse_edit(s).map_or_else(|| s.to_owned(), |time| time.to_string()))
+}
+
+fn truncated_to_millis(queued: &Value, rest: &Value) -> bool {
+    let (Some(mut precise), Some(observed)) = (
+        queued.as_str().and_then(parse_edit),
+        rest.as_str().and_then(parse_edit),
+    ) else {
+        return false;
+    };
+    let Some(clock) = precise.time.as_mut() else {
+        return false;
+    };
+    let remainder = clock.nanosecond % 1_000_000;
+    clock.nanosecond -= remainder;
+    remainder != 0 && precise == observed
 }
 
 /// Digest the unshortened author fields from a complete Gateway or REST
@@ -57,6 +74,74 @@ pub(crate) fn author_revision_in_guild(
     raw: &Value,
     reply_to: Option<&str>,
     guild: Option<&str>,
+) -> String {
+    revision_at(raw, reply_to, guild, &raw["edited_timestamp"])
+}
+
+// Automatic link previews can change independently of an edit. Only the
+// projected, authored rich text should participate in this comparison.
+fn rich_text(body: &Value) -> impl Iterator<Item = [&Value; 3]> {
+    items(&body["embeds"])
+        .iter()
+        .filter(|embed| embed["type"] == "rich")
+        .map(|embed| [&embed["title"], &embed["description"], &embed["fields"]])
+        .filter(|fields| fields.iter().any(|v| !v.is_null()))
+}
+
+/// REST can truncate a Gateway edit to milliseconds. Only restore its precision
+/// for delivery if the unshortened REST fields prove the exact queued revision.
+/// Never round the journal's edit clock or a citation's freshness check.
+pub(crate) fn precise_delivery_revision(
+    raw: &Value,
+    fresh: Option<&mut Value>,
+    guild: &str,
+    item: &crate::journal::Item,
+) -> Option<String> {
+    let queued = &item.body;
+    let edited = &queued["edited_timestamp"];
+    if !truncated_to_millis(edited, &raw["edited_timestamp"]) {
+        return None;
+    }
+    // A withheld source can only withdraw text, never authorize delivery.
+    let parent = fresh.as_deref().unwrap_or(queued)["reply_to"].as_str();
+    let precise = revision_at(raw, parent, Some(guild), edited);
+    if !item.matches_revision(&precise) {
+        return None;
+    }
+    if let Some(body) = fresh {
+        // Intake can retain only a prefix under the row budget. Compare and
+        // deliver at most that prefix, even when the REST tail now fits.
+        let mut trimmed = Vec::new();
+        for key in ["embeds", "components"] {
+            let retained = items(&queued[key]).len();
+            if items(&queued["truncated_fields"]).iter().any(|v| v == key)
+                && let Some(rows) = body.get_mut(key).and_then(Value::as_array_mut)
+                && rows.len() > retained
+            {
+                rows.truncate(retained);
+                trimmed.push(Value::from(key));
+            }
+        }
+        if !trimmed.is_empty() {
+            body["truncated_fields"] = Value::Array(trimmed);
+        }
+        // The durable digest omits these projected fields. A conflicting
+        // authored embed or component can indicate a truly older snapshot.
+        if body["type"] != queued["type"]
+            || items(&body["components"]) != items(&queued["components"])
+            || !rich_text(body).eq(rich_text(queued))
+        {
+            return None;
+        }
+    }
+    Some(precise)
+}
+
+fn revision_at(
+    raw: &Value,
+    reply_to: Option<&str>,
+    guild: Option<&str>,
+    edited_timestamp: &Value,
 ) -> String {
     let component_files = crate::uploads::component_uploads(raw, guild);
     let attachments: Vec<_> = items(&raw["attachments"])
@@ -83,7 +168,7 @@ pub(crate) fn author_revision_in_guild(
         (poll_media(&poll["question"]), answers)
     });
     let fields = (
-        edit_time(&raw["edited_timestamp"]),
+        edit_time(edited_timestamp),
         raw["content"].as_str(),
         attachments,
         stickers,

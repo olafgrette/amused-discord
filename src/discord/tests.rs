@@ -729,6 +729,224 @@ async fn text_reply_reserves_room_for_a_later_parent_withdrawal() {
     peer.finish().await;
 }
 
+async fn edit_peer(rows: impl IntoIterator<Item = Value>) -> Peer {
+    let mut calls = Vec::new();
+    for row in rows {
+        calls.extend(scopes());
+        calls.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+        calls.push(http("GET /channels/81/messages/100", 200, row));
+    }
+    Peer::new(calls).await
+}
+
+#[tokio::test]
+async fn a_millisecond_rest_timestamp_can_confirm_a_precise_edit_after_restart() {
+    let mut gateway = message("100", "edited body");
+    gateway["edited_timestamp"] = "2026-01-01T00:00:01.456700+00:00".into();
+    let mut rest = gateway.clone();
+    rest["edited_timestamp"] = "2026-01-01T00:00:01.456Z".into();
+    rest["author"]["username"] = "current name".into();
+    let mut changed = rest.clone();
+    changed["content"] = "old body".into();
+    let mut other_file = rest.clone();
+    other_file["attachments"] = json!([{"id":"141","filename":"other.txt"}]);
+    let mut previous = rest.clone();
+    previous["edited_timestamp"] = "2026-01-01T00:00:01.455Z".into();
+    let mut precise = rest.clone();
+    precise["edited_timestamp"] = "2026-01-01T00:00:01.456699Z".into();
+    let peer = edit_peer([changed, other_file, previous, precise, rest]).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let now = now_seconds();
+    let journal = Journal::open(&state).unwrap();
+    let mut queued = project(&gateway, route, None, "42", &peer.discord.config).unwrap();
+    queued["event"] = "update".into();
+    let revision = crate::intake::author_revision(&gateway, None);
+    journal.enqueue(route, &revision, &queued, now).unwrap();
+    let mut next = queued.clone();
+    next["message_id"] = "101".into();
+    journal.enqueue(route, "later", &next, now + 1).unwrap();
+    drop(journal);
+
+    let journal = Journal::open(&state).unwrap();
+    let item = journal.peek(route, now + 2).unwrap().unwrap();
+    for expected in [false, false, false, false, true] {
+        let DeliveryView::Ready {
+            body,
+            observation: Some(source),
+            ..
+        } = peer.discord.delivery_view(route, &item).await
+        else {
+            panic!("expected a freshly projected update");
+        };
+        assert_eq!(item.matches_revision(&source.revision), expected);
+        if expected {
+            assert_eq!(body["event"], "update");
+            assert_eq!(body["username"], "current name");
+            assert_eq!(body["text"], "edited body");
+        }
+    }
+    assert!(journal.claim_item(route, &item, now + 2).unwrap());
+    journal.accept(item.id, "accepted-edit", now + 2).unwrap();
+    assert_eq!(
+        journal.peek(route, now + 2).unwrap().unwrap().body["message_id"],
+        "101"
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn truncated_rest_time_does_not_hide_a_conflicting_bot_edit() {
+    let mut gateway = message("100", "build report");
+    gateway["author"] = json!({"id":"85","bot":true,"username":"reporter"});
+    gateway["edited_timestamp"] = "2026-01-01T00:00:01.456700Z".into();
+    gateway["embeds"] = json!([{"type":"rich","title":"Current status","fields":[{"name":"result","value":"pass"}]}]);
+    gateway["components"] = json!([{"type":10,"content":"Current result"}]);
+    let mut rest = gateway.clone();
+    rest["edited_timestamp"] = "2026-01-01T00:00:01.456000+00:00".into();
+    let mut title = rest.clone();
+    title["embeds"][0]["title"] = "Previous status".into();
+    let mut field = rest.clone();
+    field["embeds"][0]["fields"][0]["value"] = "fail".into();
+    let mut component = rest.clone();
+    component["components"][0]["content"] = "Previous result".into();
+    // Automatic previews are not authored edit evidence.
+    rest["embeds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"link"}));
+    let peer = edit_peer([title, field, component, rest]).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let mut queued = project(&gateway, route, None, "42", &peer.discord.config).unwrap();
+    queued["event"] = "update".into();
+    let now = now_seconds();
+    let revision = crate::intake::author_revision(&gateway, None);
+    journal.enqueue(route, &revision, &queued, now).unwrap();
+    let item = journal.peek(route, now).unwrap().unwrap();
+    for expected in [false, false, false, true] {
+        let DeliveryView::Ready {
+            observation: Some(source),
+            ..
+        } = peer.discord.delivery_view(route, &item).await
+        else {
+            panic!("expected a projected bot edit");
+        };
+        assert_eq!(item.matches_revision(&source.revision), expected);
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn truncated_rest_time_compares_and_delivers_only_retained_authored_rows() {
+    for key in ["components", "embeds"] {
+        let mut gateway = message("100", "report");
+        gateway["author"] = json!({"id":"85","bot":true,"username":"reporter"});
+        gateway["edited_timestamp"] = "2026-01-01T00:00:01.456700Z".into();
+        let large = "🎵".repeat(1800);
+        let (row, field) = if key == "components" {
+            (json!({"type":10,"content":large}), "content")
+        } else {
+            (json!({"type":"rich","description":large}), "description")
+        };
+        gateway[key] = json!([row, row, row]);
+        let mut rest = gateway.clone();
+        rest["edited_timestamp"] = "2026-01-01T00:00:01.456Z".into();
+        // A short, unverified tail could fit on delivery even though it did
+        // not fit when the queued projection was admitted.
+        let mut short = rest.clone();
+        short[key][2][field] = "unverified tail".into();
+        let mut conflict = short.clone();
+        conflict[key][0][field] = "older".into();
+        let peer = edit_peer([rest, short, conflict]).await;
+        let route = &peer.discord.config.routes["81"];
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("state")).unwrap();
+        let mut queued = project(&gateway, route, None, "42", &peer.discord.config).unwrap();
+        queued["event"] = "update".into();
+        assert_eq!(queued[key].as_array().unwrap().len(), 2);
+        let now = now_seconds();
+        let revision = crate::intake::author_revision(&gateway, None);
+        journal.enqueue(route, &revision, &queued, now).unwrap();
+        let item = journal.peek(route, now).unwrap().unwrap();
+        for expected in [true, true, false] {
+            let DeliveryView::Ready {
+                body,
+                observation: Some(source),
+                ..
+            } = peer.discord.delivery_view(route, &item).await
+            else {
+                panic!("expected projected edit");
+            };
+            assert_eq!(item.matches_revision(&source.revision), expected);
+            if expected {
+                assert_eq!(body[key], queued[key]);
+                assert_eq!(body["truncated_fields"], json!([key]));
+                assert!(ascii_json_len(&body) <= 60 * 1024);
+            }
+        }
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn truncated_rest_time_allows_new_filter_to_withdraw_a_queued_edit() {
+    let mut gateway = message("100", "private");
+    gateway["edited_timestamp"] = "2026-01-01T00:00:01.000301Z".into();
+    let mut rest = gateway.clone();
+    rest["edited_timestamp"] = "2026-01-01T00:00:01Z".into();
+    let peer = edit_peer([rest.clone(), rest]).await;
+    let route = &peer.discord.config.routes["81"];
+    let now = 1767225602;
+    for event in ["create", "update"] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("state")).unwrap();
+        // The prior configuration admitted the text before the filter changed.
+        let queued = json!({"v":1,"event":event,"guild_id":"80","channel_id":"81",
+            "message_id":"100","author_id":"84","author_is_bot":false,"type":0,
+            "timestamp":gateway["timestamp"],"edited_timestamp":gateway["edited_timestamp"],
+            "text":gateway["content"]});
+        let revision = crate::intake::author_revision(&gateway, None);
+        journal.enqueue(route, &revision, &queued, now).unwrap();
+        let item = journal.peek(route, now).unwrap().unwrap();
+        match peer.discord.delivery_view(route, &item).await {
+            DeliveryView::Withhold {
+                state: "filtered",
+                edited_at,
+            } if event == "create" => {
+                journal
+                    .withhold_source(route, item.id, "filtered", edited_at.as_deref(), now)
+                    .unwrap();
+                assert!(journal.peek(route, now).unwrap().is_none());
+            }
+            DeliveryView::Ready {
+                body,
+                observation: Some(source),
+                ..
+            } if event == "update" => {
+                journal
+                    .replace_observed(
+                        route,
+                        item.id,
+                        &source.revision,
+                        &body,
+                        source.edited_at.as_deref(),
+                        now,
+                    )
+                    .unwrap();
+                let replacement = journal.peek(route, now).unwrap().unwrap();
+                assert_ne!(replacement.id, item.id);
+                assert_eq!(replacement.body["context_state"], "filtered");
+                assert!(replacement.body.get("text").is_none());
+            }
+            _ => panic!("expected a visibility withdrawal"),
+        }
+    }
+    peer.finish().await;
+}
+
 #[tokio::test]
 async fn queued_peer_is_rechecked_before_delivery_and_recovery() {
     let mut raw = message("100", "peer handoff");

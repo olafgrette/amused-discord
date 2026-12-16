@@ -580,8 +580,15 @@ fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
         return;
     }
     let m = out.as_object_mut().expect("projection is an object");
-    let mut truncated = Vec::new();
-    size += str_len("truncated_fields") + 4; // entry comma, colon, empty array
+    // A delivery recheck may already have capped fields to the journal's
+    // retained prefix. Their markers are included in the measured size.
+    let mut truncated = match m.remove("truncated_fields") {
+        Some(Value::Array(fields)) => fields,
+        _ => {
+            size += str_len("truncated_fields") + 4; // entry comma, colon, empty array
+            Vec::new()
+        }
+    };
     for key in [
         "reactions",
         "embeds",
@@ -608,8 +615,10 @@ fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
         };
         let entry = str_len(key) + 2;
         size -= entry + ascii_json_len(&value);
-        size += usize::from(!truncated.is_empty()) + str_len(key);
-        truncated.push(Value::from(key));
+        if !truncated.iter().any(|v| v == key) {
+            size += usize::from(!truncated.is_empty()) + str_len(key);
+            truncated.push(Value::from(key));
+        }
         let budget = row_limit.saturating_sub(size + entry);
         let keep = if key == "attachments"
             && let (Some(rows), Some(id)) = (value.as_array_mut(), attachment_id)
@@ -951,6 +960,20 @@ mod tests {
                 json!([{"type":"rich"}])
             );
         }
+    }
+
+    #[test]
+    fn final_budget_preserves_earlier_truncation_without_duplicate_markers() {
+        let mut row = json!({
+            "text":"visible",
+            "embeds":[{"description":"x".repeat(200)}],
+            "components":[{"content":"y".repeat(200)}],
+            "truncated_fields":["components"]
+        });
+        limit(&mut row, None, 120);
+        assert_eq!(row["truncated_fields"], json!(["components", "embeds"]));
+        assert_eq!(row["text"], "visible");
+        assert!(ascii_json_len(&row) <= 120);
     }
 
     #[test]

@@ -225,6 +225,10 @@ The journal is the source of truth about **known** posts. It can represent uncer
 
 Serialize Muse envelope delivery per channel. Deduplicate Gateway replays by message ID and event revision, including when REST and Gateway both observe a post. Mark each envelope in flight before the text or inline-image send, then save the Muse acknowledgement. Retry confirmed unsent envelopes with backoff. A lost acknowledgement or a restart mid-send leaves delivery unknown. Surface the gap and continue with subsequent events. Repeating a human create could spawn another sender.
 
+On delivery, REST can return the same edit with its timestamp truncated to milliseconds. If the REST time is exactly the queued time truncated to milliseconds, recompute the revision from the fresh, unshortened REST fields using the precise queued time. Require a matching stored digest. For visible messages also check the projected components and authored rich embed text. If intake trimmed those arrays, compare and deliver only the retained prefix. A new filter can still withdraw the matching source. A conflicting older snapshot must wait for convergence or expiry.
+
+This exception applies only to delivery. Keep full precision for edit ordering and citation checks. If an edit replaces an undelivered create, the corrected create can reach the room chat while a citation of it still returns `stale` because REST lacks the full edit time.
+
 Start at live traffic on first enable. Resume the Gateway session when possible. After a non-resumable gap, report the affected interval and resume live intake. Keep old history available for context. Bound the backlog per channel and expire reply targets 15 minutes after message creation (proposed), whether or not Muse was addressed. On overflow, record the gap and expire affected work. Keep settled receipts for a proposed seven days, prune delivered envelope bodies, and retain unresolved attempt metadata for operator review. If state cannot be committed, stop the affected sends. A registered command and a healthy Discord route are separate readiness signals.
 
 ## Deployment

@@ -358,15 +358,24 @@ impl Discord {
                         edited_at: None,
                     });
                 }
-                let edited_at =
-                    crate::message::timestamp(&raw["edited_timestamp"]).map(str::to_owned);
-                let fresh = crate::message::project_fields(
+                let mut fresh = crate::message::project_fields(
                     &raw,
                     route,
                     channel["name"].as_str(),
                     &bot,
                     &self.config,
                 );
+                let precise = crate::intake::precise_delivery_revision(
+                    &raw,
+                    fresh.as_mut(),
+                    &route.guild_id,
+                    item,
+                );
+                // A newly filtered edit must be able to invalidate the same
+                // pending source without moving its high-resolution clock back.
+                let timestamp = if precise.is_some() { queued } else { &raw };
+                let edited_at =
+                    crate::message::timestamp(&timestamp["edited_timestamp"]).map(str::to_owned);
                 let Some(mut body) = fresh else {
                     let filtered = !raw["webhook_id"].is_null()
                         || raw["content"]
@@ -429,11 +438,13 @@ impl Discord {
                         edited_at,
                     });
                 }
-                let revision = crate::intake::author_revision_in_guild(
-                    &raw,
-                    body["reply_to"].as_str(),
-                    Some(&route.guild_id),
-                );
+                let revision = precise.unwrap_or_else(|| {
+                    crate::intake::author_revision_in_guild(
+                        &raw,
+                        body["reply_to"].as_str(),
+                        Some(&route.guild_id),
+                    )
+                });
                 let candidate = if body["author_id"] == bot {
                     None
                 } else {

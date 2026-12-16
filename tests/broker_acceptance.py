@@ -322,6 +322,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_install_route_deliver_and_recover(self):
         await self.run_fixture()
 
+    async def test_update_with_truncated_rest_timestamp(self):
+        await self.run_fixture(case="truncated_edit")
+
     async def test_custom_skill_on_broker_reconnect(self):
         for name, yaml_name in (("amused-discord-sandbox", "amused-discord-sandbox"), ("123", "'123'")):
             with self.subTest(name=name):
@@ -607,6 +610,67 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
         with (patch.object(api, "session", return_value=Muse()),
               patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
+            if case == "truncated_edit":
+                async with process() as (ws, _), broker(wait_for_gate=False):
+                    async def expect(kind, row):
+                        event = await asyncio.wait_for(chats.get(), 6)
+                        self.assertEqual((event["event"], event["message_id"], event["text"]),
+                                         (kind, row["id"], row["content"]))
+
+                    created = datetime.now(timezone.utc).replace(microsecond=0)
+                    source = dict(message(500, "8100", "First wording"), timestamp=created.isoformat())
+                    await peer.create(ws, source)
+                    await expect("create", source)
+                    # Delivery of the next row proves the first acknowledgement advanced the FIFO.
+                    accepted = message(501, "8100", "Before the edit")
+                    await peer.create(ws, accepted)
+                    await expect("create", accepted)
+
+                    update = dict(source, content="Revised wording", edited_timestamp=created.replace(microsecond=456700).isoformat(),
+                                  pinned=False, mention_everyone=False, mention_roles=[], attachments=[], embeds=[])
+                    rest = dict(update, edited_timestamp=created.replace(microsecond=456000).isoformat())
+                    peer.messages[source["channel_id"], source["id"]] = rest
+                    first_request = len(peer.requests)
+                    # Gateway replays must leave the millisecond REST snapshot intact.
+                    await peer.gateway_event(ws, "MESSAGE_UPDATE", update)
+                    await peer.gateway_event(ws, "MESSAGE_UPDATE", update)
+                    later = message(502, "8100", "After the edit")
+                    await peer.create(ws, later)
+                    await peer.create(ws, later)
+                    fence = message(503, "8100", "End of replays")
+                    await peer.create(ws, fence)
+                    await expect("update", rest)
+                    self.assertIn(("GET", f"/channels/8100/messages/{source['id']}"), peer.requests[first_request:])
+                    await expect("create", later)
+                    await expect("create", fence)
+                    self.assertTrue(chats.empty())
+
+                # Persist another precise edit and its successor while the broker
+                # is down. Restart with the same journal and no Gateway replay.
+                edit = dict(update, content="Edited offline", edited_timestamp=created.replace(microsecond=789100).isoformat())
+                rounded = dict(edit, edited_timestamp=created.replace(microsecond=789000).isoformat())
+                peer.messages["8100", source["id"]] = rounded
+                successor = message(504, "8100", "Queued behind the edit")
+                database = root / "state/journal.sqlite3"
+                async with process() as (ws, _):
+                    await peer.gateway_event(ws, "MESSAGE_UPDATE", edit)
+                    await peer.create(ws, successor)
+                    async with asyncio.timeout(6):
+                        with closing(sqlite3.connect(database)) as db:
+                            while not db.execute("SELECT 1 FROM envelopes WHERE message_id=? AND state='pending'",
+                                                 (successor["id"],)).fetchone():
+                                await asyncio.sleep(0.02)
+                with closing(sqlite3.connect(database)) as db:
+                    pending = db.execute("SELECT event, message_id FROM envelopes WHERE state='pending' ORDER BY id")
+                    self.assertEqual(pending.fetchall(), [("update", source["id"]), ("create", successor["id"])])
+                async with process() as (ws, _), broker(wait_for_gate=False):
+                    await expect("update", rounded)
+                    await expect("create", successor)
+                    live = message(505, "8100", "After restart")
+                    await peer.create(ws, live)
+                    await expect("create", live)
+                    self.assertTrue(chats.empty())
+                return
             if case == "custom_skill":
                 async with process() as (ws, _):
                     for index in (500, 501):

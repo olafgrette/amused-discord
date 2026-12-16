@@ -85,7 +85,9 @@ cargo build --locked
 target/debug/amused-discord --config /etc/amused-discord/config.toml --state-dir ./discord-state
 ```
 
-The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart it logs the possible gap since the previous checkpoint. On each broker connection the provider installs its skill and publishes its catalog. Before delivery it checks Discord access, re-reads messages that carry text and checks that Muse still acknowledges the catalog. Use `amused status` to check that Muse acknowledged each command listed above. SIGTERM or Ctrl-C stops the socket reader and allows up to six seconds for buffered events to reach the journal.
+The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart the provider drains unexpired journal entries in order per channel. It logs the possible gap since the previous checkpoint. It does not automatically backfill Discord history for that gap. Use `discord.read` to inspect missed activity.
+
+On each broker connection the provider installs its skill and publishes its catalog. Before delivery it checks Discord access, re-reads messages that carry text and checks that Muse still acknowledges the catalog. Use `amused status` to check that Muse acknowledged each command listed above. SIGTERM or Ctrl-C stops the socket reader and allows up to six seconds for buffered events to reach the journal.
 
 If a human corrects a message before its first delivery, Muse receives one create with the corrected text. The journal records the delivered revision whether REST or the Gateway saw it first. A confirmed deletion or filtered parent suppresses its quoted text in queued replies. Later edits and deletions are passive. Delete events for previously unseen IDs are skipped because Discord omits the original author and webhook status.
 
