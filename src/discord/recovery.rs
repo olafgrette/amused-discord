@@ -1,7 +1,34 @@
 use super::*;
 use crate::{intake::author_revision_in_guild, message::attachment};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostLookup<'a> {
+    channel_id: &'a str,
+    send_id: &'a str,
+}
 
 impl Discord {
+    /// A directed post need not have a message to look it up under. A lookup
+    /// can never reserve the UUID or dispatch a new post.
+    pub(super) async fn recover_post(
+        &self,
+        journal: &Journal,
+        args: &Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let lookup = PostLookup::deserialize(args).map_err(|_| Failure::Invalid)?;
+        let route = self.route(lookup.channel_id)?;
+        let send_id = Uuid::parse_str(lookup.send_id).map_err(|_| Failure::Invalid)?;
+        self.outbound_access(route, deadline).await?;
+        let receipt = journal
+            .post_by_send_id(route, &send_id.to_string())
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::Unavailable)?;
+        Ok(self.receipt_view(receipt))
+    }
+
     /// The policy may have changed since the receipt was recorded. Preserve
     /// evidence of the write even when its text can no longer leave the service.
     pub(super) fn receipt_view(&self, mut receipt: Value) -> Value {
@@ -53,7 +80,8 @@ impl Discord {
         {
             return Ok(summary("unavailable"));
         }
-        let Some(mut body) = project(&raw, route, None, bot, &self.config) else {
+        let Some(mut body) = crate::message::project_fields(&raw, route, None, bot, &self.config)
+        else {
             return Ok(summary(
                 if !raw["webhook_id"].is_null()
                     || raw["content"]
@@ -66,6 +94,25 @@ impl Discord {
                 },
             ));
         };
+        if body["event"] != "create"
+            || !matches!(body["type"].as_u64(), Some(0 | 19))
+            || body["author_is_bot"].as_bool()
+                != journal
+                    .target_is_bot(route, parent)
+                    .map_err(|_| Failure::Unavailable)?
+            || (body["author_is_bot"] == true && body["is_agent_trigger"] != true)
+            || body["author_id"].as_str()
+                != journal
+                    .admitted_author(route, parent)
+                    .map_err(|_| Failure::Unavailable)?
+                    .as_deref()
+        {
+            return Ok(summary("unavailable"));
+        }
+        body.as_object_mut()
+            .expect("projected message")
+            .remove("is_agent_trigger");
+        let mut body = crate::message::finish_projection(body, None).ok_or(Failure::Unavailable)?;
         let revision =
             author_revision_in_guild(&raw, body["reply_to"].as_str(), Some(&route.guild_id));
         if let Some(quoted) = body["reply_to"].as_str()

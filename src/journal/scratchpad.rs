@@ -182,15 +182,18 @@ fn reply_author(
     parent: &str,
     send: &str,
 ) -> Result<Option<String>> {
-    // A passive post has no linked attempt. A proactive post cites no source.
-    // An ordinary post can cite the source with or without a Discord reference.
+    // New uncited posts may use an explicit source. Cited posts remain bound
+    // to their citations. A legacy standalone or unlinked receipt grants nothing.
     Ok(tx.query_row(
         "SELECT p.author_id FROM outbound_entries a JOIN outbound_entries p ON p.position=a.receipt_position
-         JOIN outbound_context c ON c.position=a.position AND c.message_id=?5
          WHERE a.send_id=?1 AND a.guild_id=?2 AND a.channel_id=?3 AND a.session_id=?4
             AND a.state='posted' AND a.post_started=1 AND p.message_id IS NOT NULL
             AND (p.guild_id,p.channel_id,p.session_id)=(a.guild_id,a.channel_id,a.session_id)
-            AND p.parent IS a.parent",
+            AND p.parent IS a.parent AND a.legacy_standalone_echo IS NULL
+            AND EXISTS (SELECT 1 FROM reply_targets t JOIN envelopes e ON e.id=t.envelope_id
+                WHERE e.guild_id=?2 AND e.channel_id=?3 AND e.session_id=?4 AND e.message_id=?5 AND t.is_bot=0)
+            AND (NOT EXISTS (SELECT 1 FROM outbound_context WHERE position=a.position)
+                 OR EXISTS (SELECT 1 FROM outbound_context WHERE position=a.position AND message_id=?5))",
         params![send, route.guild_id, route.channel_id, route.session_id.to_string(), parent],
         |row| row.get(0),
     ).optional()?)
@@ -366,7 +369,7 @@ impl Journal {
             }
             let admitted: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM reply_targets t JOIN envelopes e ON e.id=t.envelope_id
-                 WHERE e.id=?1 AND e.author_id=?2 AND t.note_revoked_id IS NOT e.id)",
+                 WHERE e.id=?1 AND e.author_id=?2 AND t.is_bot=0 AND t.note_revoked_id IS NOT e.id)",
                 params![target.id, source_author],
                 |r| r.get(0),
             )?;

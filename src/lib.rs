@@ -10,8 +10,14 @@ mod uploads;
 mod vm_source;
 
 pub(crate) fn now_seconds() -> i64 {
+    now_micros() / 1_000_000
+}
+
+pub(crate) fn now_micros() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock before Unix epoch")
-        .as_secs() as i64
+        .as_micros()
+        .try_into()
+        .expect("clock beyond Unix microsecond range")
 }

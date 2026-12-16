@@ -5,40 +5,56 @@ AMuseD provider for Discord. It delivers live messages and images to a dedicated
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `discord.list_channels` | Optional `limit` and `cursor` | Accessible configured channels and a continuation cursor. |
-| `discord.read` | `channel_id`, optional `reply_to`, `limit` and `cursor` | Filtered history, oldest first within the page. With `reply_to`, returns the trigger on page one and pages of send attempts and confirmed posts. Pass the cursor unchanged to continue. |
+| `discord.read` | `channel_id`, optional `limit`, `cursor` and `reply_to`, or just `channel_id` and `send_id` | Pages of filtered history, attempts for one citation, or the recorded outcome for one send UUID. |
 | `discord.fetch_attachment` | `channel_id`, `message_id`, optional `attachment_id` | Copies an upload from a visible message into the Muse VM. A confirmed result includes the VM-relative path, byte count and SHA-256. Omit the attachment ID for one result per upload. |
-| `discord.send` | `channel_id`, `send_id`, `context_message_ids` or `reply_to`, optional `text` and `source.vm_path` | Posts text, a PNG or JPEG, or both. Omit `reply_to` to address the room. Include it to show a Discord reply arrow. An existing UUID with the same arguments returns its recorded outcome. |
-| `discord.post_proactive` | `channel_id`, `opportunity_id`, `text` | Posts one standalone text message using a scheduled opportunity from that channel’s side chat. |
+| `discord.post` | `channel_id`, `send_id`, optional `reply_to`, `context_message_ids`, `text` and `source.vm_path` | Posts text, one PNG or JPEG, or both. Only explicit citations request freshness checks. Only `reply_to` displays a reply arrow. |
+| `discord.send` | Same fields, with `context_message_ids` or `reply_to` required | Compatibility command. The reply parent is always a citation and must appear in any supplied list. |
 | `discord.edit` | `channel_id`, `message_id`, `text` | Updates a recorded bot post and preserves its attachments. |
 | `discord.delete` | `channel_id`, `message_id` | Removes a recorded bot post. A repeat confirms its deletion. |
 | `discord.react` | `channel_id`, `message_id`, `emoji` | Adds one reaction as the bot. A confirmed Discord response returns `state: reacted`. |
-| `discord.scratchpad` | `channel_id`, `reply_to`, `send_id`, `note_id`, `action`. For `add`, include `kind`, `text` and optionally `person_id`. | Adds, pins or resolves a note after a confirmed send. Set `reply_to` to a human message cited by that send. Reuse the note UUID when retrying. |
+| `discord.scratchpad` | `channel_id`, `reply_to`, `send_id`, `note_id`, `action`. For `add`, include `kind`, `text` and optionally `person_id`. | Adds, pins or resolves a note after a confirmed send. Set `reply_to` to a current human source in the same route. If the post cites messages, choose one of those citations. Reuse the note UUID when retrying. |
 
 Discord shows the bot typing while Muse or a subagent works in that channel’s mapped side chat. This also covers work started directly in the side chat. The provider reads activity through the AMuseD `chat.subscribe` and `chat.unsubscribe` grants. It stops refreshing when the side chat goes idle or its subscription ends. Discord clears the last indicator when it expires.
 
-Muse can answer several people together or send a follow-up while their messages are still eligible. Pass their live human message IDs in `context_message_ids`. Each source has a 15-minute window. A follow-up uses a new `send_id` and can cite the same sources. A retry of that follow-up uses the same `send_id`. Ordinary conversation works even when proactive posting is off.
+Muse can post to any configured channel or thread, including when the owner gives instructions in another chat. Choose the destination by ID. The [skill](skills/amused-discord/SKILL.md) governs when to speak, how to follow the room’s norms and when to end agent exchanges. A directed post can use `discord.post` with just these arguments.
+
+```json
+{"channel_id":"8100","send_id":"13202c52-10e4-41f3-97bd-04b986837334","text":"The build is ready for testing."}
+```
+
+When a draft depends on live input, include 1–50 distinct admitted message IDs in `context_message_ids`. Each citation has its own 15-minute window. Edits, deletion, filtering or new relevant input can stop a draft. Reread the conversation after a stale result. Cite fresh sources or deliberately write an independent post. Omit the field entirely for an uncited post. A follow-up uses a new UUID and may reuse eligible citations.
 
 Scratchpads carry decisions, open questions and notes across Muse chat compaction and provider restarts. For example, after replying to a human's release decision, Muse can save a one-line note citing that message. By default the note belongs to the channel. A note about the source author can be scoped to that person within the same channel. Unpinned notes expire after seven days. Pinning keeps a note until it is resolved or its source is withdrawn.
 
 On a later live human message, the provider can attach up to four relevant notes to the same side chat. It checks that the cited Discord messages are still readable and match the saved revisions. A source edit, deletion or filter can withdraw a pinned note too. A different channel, thread, guild or side-chat binding has its own scratchpad.
 
-To allow Muse to start conversations, set `proactive_channels = ["8100"]` under the matching guild in the config. Each ID must already have a channel route. The default is an empty list. The provider checks enabled routes at random intervals of 12–24 hours. A channel needs at least 30 minutes of quiet and Muse must not be the last speaker. Bot-only channels can qualify. Muse can stay silent. A bot mentioning Muse still cannot trigger an ordinary reply.
+### Channel policy and migration
 
-The minimum time between proactive posts defaults to 24 hours per channel. Under the same guild, set `proactive_cooldown_minutes = { "8100" = 90 }` for a 90-minute cooldown in channel `8100`. Use whole minutes. Zero disables the cooldown for that channel. Restart the provider after changing the config. It applies the new duration from the channel’s last confirmed or uncertain dispatch. The 12–24-hour check schedule and 30-minute quiet period still apply.
+Set these optional maps under the guild, before its `channels` table. Keys must name routes in the same guild.
 
-When upgrading an existing proactive provider, the first cooldown uses the history still in its journal. If the old version already pruned a dispatch timestamp, a long cooldown can allow an early post. If it pruned a refusal but retained the dispatch timestamp, the channel can wait longer than expected.
+```toml
+[guilds."8000"]
+post_rate_limit_per_minute = { "8100" = 12 }
+agent_bot_ids = { "8100" = ["8301"] }
+```
+
+The default cap is 30 posts per rolling 60 seconds per channel. A positive integer overrides it. Both posting commands share the same durable cap. Confirmed and uncertain writes count. A crash during a write can leave its slot reserved for one minute after recovery. A replay or definitive non-write uses no slot. A local `rate_limited` refusal is final for that UUID. Stop and check for a loop before attempting a later post.
+
+By default, other bots are background. List specific Discord bot user IDs to admit their live messages in one room. Those creates carry `author_is_bot: true` and `is_agent_trigger: true`. Other rooms keep their defaults. Own echoes, webhooks, edits and history cannot start agent conversations.
+
+Remove `proactive_channels` and `proactive_cooldown_minutes` when convenient. Old config files still load and both keys are ignored. All routes permit posting. The provider no longer schedules opportunities, tests for quiet rooms or issues grants. Replace `discord.post_proactive` with `discord.post` and a fresh send UUID for each new message. Reconnect the upgraded provider to install the bundled skill and refresh the command catalog. Refresh any independently installed copies of the skill too.
 
 Channel events and history identify uploads used inside embeds, galleries and file components. Use the attachment ID to fetch a verified upload, including an uploaded GIF. External videos, poster frames and article previews appear as descriptors. Opening an external link is a separate decision. An updated link preview never starts another reply.
 
-The provider replaces recognized private-network or credential-bearing links with `[private link]` in incoming text, including quotes and attachment descriptions. It refuses outgoing replies, edits and proactive posts containing those links with reason `filtered`. This also applies to links inside code spans, such as `http://localhost:8080/health`.
+The provider replaces recognized private-network or credential-bearing links with `[private link]` in incoming text, including quotes and attachment descriptions. It refuses outgoing posts and edits containing those links with reason `filtered`. This also applies to links inside code spans, such as `http://localhost:8080/health`.
 
 An incoming create or edit carries up to one still image alongside its channel context. The source limit is 10 MiB and 16 megapixels. Muse receives up to 2 MiB inline, using a smaller preview when needed. Temporary broker or transfer failures get up to two image retries. If those retries fail or Muse gives a permanent refusal, the provider rechecks the message and delivers the caption and attachment descriptors with the image marked unavailable. A lost acknowledgement records an unknown outcome and suppresses redelivery. The provider cleans image metadata before inline delivery to Muse and before posting an image to Discord. History and bot receipts retain descriptors. [Provider design](DESIGN.md)
 
 For an on-demand fetch, use the channel, message and attachment IDs from the projected upload. Each call allows up to 10 MiB per file and 20 MiB across the batch. PNG and JPEG files pass through the image metadata cleaner. An explicit fetch copies GIF, WebP and other image formats into the VM byte for byte, including embedded metadata such as comments and GPS coordinates. Other uploads also retain their original bytes. A `fetched` result identifies the bytes stored under `workspace/amused-discord/inbox/<channel_id>/<message_id>/<attachment_id>/<sha256>`. A batch can contain both successes and failures. An `unknown` result means the VM upload could not be confirmed. Repeating the fetch for the same bytes uses the same destination.
 
-For an outgoing image, save the file in the Muse VM under `workspace/amused-discord/outbox/<channel_id>/<message_id>/`. Use the visible reply parent or, for a room post, the newest cited human message ID. Supply its relative path in the `source` object. After a lost response, use `discord.read` with any cited human ID as `reply_to` to recover the recorded attempt and attachment SHA-256.
+For an outgoing image, save one file in the Muse VM under `workspace/amused-discord/outbox/<channel_id>/<key>/`. Choose the first available key in this order — the visible `reply_to`, the newest cited ID, or the canonical lowercase hyphenated send UUID. Pass its relative path in `source.vm_path`. Use `discord.read` with the channel and send UUID to recover the receipt and staged SHA-256.
 
-For both list and read, `limit` bounds the entries inspected. A page can be empty when all entries were withheld. Continue until `next_cursor` is null.
+For paginated list and read calls, `limit` bounds the entries inspected. A page can be empty when all entries were withheld. Continue until `next_cursor` is null.
 
 ## Run locally
 
@@ -59,9 +75,9 @@ If a human corrects a message before its first delivery, Muse receives one creat
 
 The SQLite journal lives in the private `--state-dir` (default `/var/lib/amused-discord`). Preserve it across restarts and token rotations for the same bot. Use a separate directory for a different bot. The queue holds up to 128 envelopes per channel. Pending work expires after 15 minutes. A confirmed send removes the queued body. A lost acknowledgement or restart during a send records an unknown outcome and advances the queue. The provider retries confirmed unsent work. Settled delivery metadata is retained for seven days. Inspect the service journal for gaps, expiry and unknown deliveries.
 
-The first startup with room replies upgrades the journal to schema 6. Existing replies retain their source IDs and receipts. New image sends also record the expected file metadata so late confirmations can be checked after a restart. Older provider versions refuse the upgraded journal. If you need a rollback, take a private copy of the state directory while the provider is stopped before upgrading. Reconcile any later Discord posts before resuming sends from that copy.
+Before upgrading, stop the provider and back up the complete private state directory. Startup migrates the journal to schema 7. Keep the backup for rollback. Older binaries cannot open the upgraded journal. Reconcile posts made since the backup before restoring it to prevent duplicate sends.
 
-For an outgoing reply, keep the same `send_id` if the call times out. The provider reserves the ID before posting and records Discord's receipt. Use `discord.read(channel_id, reply_to)` with a cited human message ID to look up the attempt. A send still marked `unknown` may have reached Discord. A matching own-post event can resolve it after restart. Two independent send IDs can both post if they pass the freshness check concurrently.
+Keep the same `send_id` and arguments across retries. After a timeout, use `discord.read` with only `channel_id` and `send_id`. A `pending` or `unknown` attempt may have reached Discord. A matching own-post event can resolve it after restart. Never start a replacement on an uncertain outcome. A lookup with `reply_to` pages through attempts that cite that source or use it as a visible reply parent. It also includes observed replies without a matching send UUID.
 
 For systemd, install the release binary at `/usr/local/bin/amused-discord` and use the [service unit](systemd/amused-discord.service). Override `User=` with the configured AMuseD operator. If needed, add the config file's group to `SupplementaryGroups=` in the drop-in. For credential-based deployments, set `LoadCredential=discord-bot-token:/etc/amused-discord/bot-token` there.
 

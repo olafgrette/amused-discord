@@ -326,18 +326,30 @@ pub fn project(
     config: &Config,
 ) -> Option<Value> {
     finish_projection(
-        project_fields(raw, route, channel_name, bot_id, config)?,
+        fields(raw, route, channel_name, bot_id, config, false)?,
         None,
     )
 }
 
-/// Live delivery adds the verified image field before applying the same budget as history.
+/// Apply live trigger policy to a complete source. Delivery can then add a
+/// verified image before applying the same size limit as history.
 pub(crate) fn project_fields(
     raw: &Value,
     route: &Route,
     channel_name: Option<&str>,
     bot_id: &str,
     config: &Config,
+) -> Option<Value> {
+    fields(raw, route, channel_name, bot_id, config, true)
+}
+
+fn fields(
+    raw: &Value,
+    route: &Route,
+    channel_name: Option<&str>,
+    bot_id: &str,
+    config: &Config,
+    live: bool,
 ) -> Option<Value> {
     if !valid_id(bot_id) || config.routes.get(&route.channel_id) != Some(route) {
         return None;
@@ -360,6 +372,14 @@ pub(crate) fn project_fields(
     }
     let to_bot = reference(&mut out, raw, route, bot_id, config);
     if !own {
+        if live
+            && row.bot
+            && matches!(row.kind, 0 | 19)
+            && raw["author"].get("system").is_none_or(|flag| flag == false)
+            && config.allows_agent_bot(&route.channel_id, row.author)
+        {
+            out["is_agent_trigger"] = true.into();
+        }
         let mentioned = raw["mentions"]
             .as_array()
             .is_some_and(|users| users.iter().any(|u| id(&u["id"]) == Some(bot_id)));

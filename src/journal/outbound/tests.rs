@@ -1,5 +1,4 @@
 use super::*;
-use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use tempfile::TempDir;
@@ -51,7 +50,7 @@ fn settle_head(j: &Journal, r: &Route) {
 }
 
 #[test]
-fn only_a_live_human_create_can_grant_or_transfer_a_target() {
+fn a_passive_bot_or_an_edit_cannot_grant_a_target() {
     let (_dir, j, r) = setup();
     j.enqueue(&r, "edit", &body(&r, "29", "update", false), NOW)
         .unwrap();
@@ -456,18 +455,17 @@ fn unrelated_receipts_never_resolve_an_unknown_or_unstarted_attempt() {
 #[test]
 fn a_revoked_proactive_grant_recovers_its_receipt_without_an_echo() {
     let (dir, j, route) = setup();
-    assert!(
-        j.offer_proactive(&route, FIRST, None, DEFAULT_COOLDOWN, NOW)
-            .unwrap()
-    );
-    assert!(matches!(
-        j.reserve_proactive(&route, FIRST, "draft", NOW).unwrap(),
-        ProactiveReservation::Claimed { .. }
-    ));
-    assert!(j.start_proactive_post(&route, FIRST, NOW).unwrap());
+    j.reserve_context_send(&route, None, &[], FIRST, "draft", NOW)
+        .unwrap();
+    assert!(j.start_context_post(&route, FIRST, &[], None, NOW).unwrap());
+    version_six(&j);
+    j.db().unwrap().execute(
+        "INSERT INTO proactive_offers(id,guild_id,channel_id,session_id,issued_at,expires_at,state)
+         VALUES (?1,?2,?3,?4,?5,?6,'revoked')",
+        params![FIRST, route.guild_id, route.channel_id, route.session_id.to_string(), NOW, NOW+60],
+    ).unwrap();
     drop(j);
     let j = Journal::open(&dir.path().join("state")).unwrap();
-    j.reconcile_proactive_routes(&[], NOW + 1).unwrap();
     let mut own = body(&route, "50", "posted", true);
     own["type"] = 0.into();
     own["reply_to"] = Value::Null;
@@ -1139,4 +1137,284 @@ fn a_retained_identity_cannot_restore_text_after_the_deletion_expires() {
     assert_eq!(entries.len(), 1);
     assert!(replay.get("text").is_none() && entries[0].1.get("text").is_none());
     assert!(journal.peek(&route, now).unwrap().is_none());
+}
+
+// Restore the pre-upgrade schema around the test data.
+fn version_six(j: &Journal) {
+    j.db()
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX dispatch_expiry;
+         DROP INDEX channel_dispatch;
+         ALTER TABLE outbound_entries DROP COLUMN dispatch_at_us;
+         ALTER TABLE outbound_entries DROP COLUMN legacy_standalone_echo;
+         ALTER TABLE reply_targets DROP COLUMN is_bot;
+         PRAGMA user_version=6;
+         CREATE TABLE IF NOT EXISTS proactive_activity (
+            guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            future_id TEXT NOT NULL, quiet_until INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, channel_id, session_id, future_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS proactive_quiet_until ON proactive_activity(quiet_until);
+         CREATE TABLE IF NOT EXISTS proactive_schedules (
+            guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            next_at INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, channel_id, session_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS proactive_offers (
+            id TEXT PRIMARY KEY NOT NULL,
+            guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            latest TEXT, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'offered' CHECK (state IN ('offered','spent','revoked')),
+            last_dispatch INTEGER
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS proactive_route_offers
+            ON proactive_offers(guild_id,channel_id,session_id,expires_at);
+         CREATE INDEX IF NOT EXISTS proactive_channel_dispatch
+            ON proactive_offers(guild_id,channel_id,last_dispatch) WHERE last_dispatch IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS proactive_channel_charges (
+            guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, last_dispatch INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, channel_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS proactive_offer_age ON proactive_offers(expires_at);",
+        )
+        .unwrap();
+}
+
+#[test]
+fn schema_six_preserves_linkage_notes_pending_work_and_legacy_standalones() {
+    let (dir, j, r) = setup();
+    admit(&j, &r);
+    start(&j, &r, FIRST);
+    let own = body(&r, "50", "posted", true);
+    j.record_post(&r, "first", &own, Some(FIRST), NOW).unwrap();
+    let note = Uuid::from_u128(11).to_string();
+    let added = j
+        .apply_note(
+            &r,
+            "30",
+            FIRST,
+            &note,
+            "41",
+            "original",
+            scratchpad::Mutation::Add {
+                kind: "note".into(),
+                text: "retained".into(),
+                person_id: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(added["state"], "added");
+    reserve(&j, &r, SECOND);
+    j.reserve_context_send(&r, None, &[], THIRD, "old", NOW)
+        .unwrap();
+    assert!(j.start_context_post(&r, THIRD, &[], None, NOW).unwrap());
+    let mut passive = own.clone();
+    passive["message_id"] = "51".into();
+    passive["reply_to"] = Value::Null;
+    passive["type"] = 0.into();
+    j.record_post(&r, "passive", &passive, None, NOW).unwrap();
+    j.checkpoint_live_ms(123).unwrap();
+    version_six(&j);
+    j.db().unwrap().execute(
+        "INSERT INTO proactive_offers(id,guild_id,channel_id,session_id,issued_at,expires_at,state)
+         VALUES (?1,?2,?3,?4,?5,?6,'spent')",
+        params![THIRD, r.guild_id, r.channel_id, r.session_id.to_string(), NOW, NOW+60],
+    ).unwrap();
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(j.target_is_bot(&r, "30").unwrap(), Some(false));
+    assert_eq!(j.last_live_ms().unwrap(), 123);
+    assert_eq!(j.peek(&r, NOW).unwrap().unwrap().body["message_id"], "30");
+    assert_eq!(j.note_candidates(&r, &[], NOW).unwrap()[0].text, "retained");
+    let read = j.post_by_send_id(&r, FIRST).unwrap().unwrap();
+    assert_eq!(read["message_id"], "50");
+    assert_eq!(read["text"], own["text"]);
+    assert_eq!(
+        j.note_reply_author(&r, "30", FIRST, NOW)
+            .unwrap()
+            .as_deref(),
+        Some("40")
+    );
+    assert_eq!(
+        j.post_by_send_id(&r, SECOND).unwrap().unwrap()["reason"],
+        "interrupted_before_post"
+    );
+    assert_eq!(
+        j.post_by_send_id(&r, THIRD).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    // A passive standalone has no send UUID, including when observed again.
+    j.record_post(&r, "passive", &passive, None, NOW + 1)
+        .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, THIRD).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    passive["message_id"] = "52".into();
+    j.record_post(&r, "legacy", &passive, Some(THIRD), NOW + 2)
+        .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, THIRD).unwrap().unwrap()["message_id"],
+        "52"
+    );
+    assert!(
+        j.note_reply_author(&r, "30", THIRD, NOW + 2)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        j.apply_note(
+            &r,
+            "30",
+            THIRD,
+            &note,
+            "41",
+            "original",
+            scratchpad::Mutation::Pin,
+            NOW + 2
+        )
+        .unwrap()["state"],
+        "refused"
+    );
+    let db = j.db().unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    for table in [
+        "proactive_activity",
+        "proactive_schedules",
+        "proactive_offers",
+        "proactive_channel_charges",
+    ] {
+        assert!(!db.table_exists(None, table).unwrap());
+    }
+}
+
+#[test]
+fn admitted_peers_can_supply_citations_and_never_supply_note_sources() {
+    let (dir, j, r) = setup();
+    let mut peer = body(&r, "45", "create", true);
+    peer["is_agent_trigger"] = true.into();
+    j.enqueue(&r, "peer", &peer, NOW).unwrap();
+    let mut edit = peer.clone();
+    edit["event"] = "update".into();
+    j.enqueue(&r, "peer-edit", &edit, NOW + 1).unwrap();
+    let head = j.peek(&r, NOW + 1).unwrap().unwrap();
+    assert_eq!(head.body["event"], "create");
+    assert_eq!(head.body["is_agent_trigger"], true);
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(j.target_is_bot(&r, "45").unwrap(), Some(true));
+    let other = Route {
+        session_id: Uuid::from_u128(3),
+        ..r.clone()
+    };
+    assert_eq!(j.target_is_bot(&other, "45").unwrap(), None);
+    j.reserve_send(&r, "45", FIRST, "peer reply", NOW + 2)
+        .unwrap();
+    assert!(
+        j.start_post(&r, "45", FIRST, "peer-edit", None, NOW + 2)
+            .unwrap()
+    );
+    let mut own = body(&r, "46", "posted", true);
+    own["reply_to"] = "45".into();
+    own["author_id"] = "44".into();
+    j.record_post(&r, "own", &own, Some(FIRST), NOW + 2)
+        .unwrap();
+    assert_eq!(j.note_reply_author(&r, "45", FIRST, NOW + 2).unwrap(), None);
+    let result = j
+        .apply_note(
+            &r,
+            "45",
+            FIRST,
+            SECOND,
+            "40",
+            "peer-edit",
+            scratchpad::Mutation::Add {
+                kind: "note".into(),
+                text: "from bot".into(),
+                person_id: None,
+            },
+            NOW + 2,
+        )
+        .unwrap();
+    assert_eq!(result["state"], "refused");
+    assert!(j.note_candidates(&r, &[], NOW + 2).unwrap().is_empty());
+    assert_eq!(j.target_state(&r, "45", NOW + LIFETIME).unwrap(), "expired");
+    assert_eq!(j.target_is_bot(&r, "45").unwrap(), Some(true));
+}
+
+#[test]
+fn corrections_before_delivery_preserve_the_create_without_renewing_used_citations() {
+    for bot in [false, true] {
+        let (_dir, j, r) = setup();
+        let mut source = body(&r, "30", "create", false);
+        if bot {
+            source["author_is_bot"] = true.into();
+            source["is_agent_trigger"] = true.into();
+        }
+        j.enqueue(&r, "original", &source, NOW).unwrap();
+        start(&j, &r, FIRST);
+        j.finish_send(
+            &r,
+            FIRST,
+            &json!({"state":"refused","reason":"forbidden"}),
+            NOW,
+        )
+        .unwrap();
+        source["event"] = "update".into();
+        for correction in ["corrected", "final"] {
+            source["text"] = correction.into();
+            j.enqueue(&r, correction, &source, NOW + 1).unwrap();
+            let item = j.peek(&r, NOW + 1).unwrap().unwrap();
+            assert_eq!(item.body["event"], "create");
+            assert_eq!(item.body["text"], correction);
+            assert_eq!(item.body["is_agent_trigger"] == true, bot);
+            assert_eq!(j.target_state(&r, "30", NOW + 1).unwrap(), "stale");
+        }
+    }
+}
+
+#[test]
+fn a_corrected_pending_source_cannot_change_author_kind_or_promote_a_background_create() {
+    for (before, after) in [
+        (None, Some(true)),
+        (Some(false), Some(true)),
+        (Some(true), Some(false)),
+        (Some(true), None),
+    ] {
+        for same_revision in [true, false] {
+            let (_dir, j, r) = setup();
+            let mut original = body(&r, "45", "create", true);
+            original["author_is_bot"] = (before != Some(false)).into();
+            if before == Some(true) {
+                original["is_agent_trigger"] = true.into();
+            }
+            j.enqueue(&r, "same", &original, NOW).unwrap();
+            let head = j.peek(&r, NOW).unwrap().unwrap();
+            let mut changed = original.clone();
+            changed["event"] = "update".into();
+            changed["author_is_bot"] = (after != Some(false)).into();
+            if after == Some(true) {
+                changed["is_agent_trigger"] = true.into();
+            } else {
+                changed.as_object_mut().unwrap().remove("is_agent_trigger");
+            }
+            let revision = if same_revision { "same" } else { "new" };
+            j.replace_observed(&r, head.id, revision, &changed, None, NOW + 1)
+                .unwrap();
+            let next = j.peek(&r, NOW + 1).unwrap().unwrap().body;
+            if before.is_none() && same_revision {
+                assert_eq!(next, original);
+            } else {
+                assert_eq!(next["event"], "update");
+            }
+            assert!(next.get("is_agent_trigger").is_none());
+            assert!(!j.target_matches(&r, "45", revision, NOW + 1).unwrap());
+            assert_eq!(j.target_is_bot(&r, "45").unwrap(), before);
+        }
+    }
 }

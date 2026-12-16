@@ -338,9 +338,89 @@ async fn explicit_singleton_context_keeps_the_legacy_digest() {
     let mut explicit = args();
     explicit["context_message_ids"] = json!([PARENT]);
     assert_eq!(f.call(&explicit).await, json!({"state":"pending"}));
+    assert_eq!(f.post(&explicit).await, json!({"state":"pending"}));
     // Without a visible parent the same source is a different send.
     assert_eq!(f.call(&room(SEND, &[PARENT])).await, refused("invalid"));
     assert!(f.state.lock().unwrap().posts.is_empty());
+}
+
+#[tokio::test]
+async fn post_checks_citations_independently_of_its_visible_parent() {
+    let f = Fixture::new().await;
+    f.admit(now_seconds());
+    let mut draft = room(SEND, &[PARENT]);
+    draft["reply_to"] = SECOND.into();
+    let raw = own("110", SEND, CONTENT, Some(SECOND));
+    f.responses([Some((200, raw))]);
+    assert_eq!(f.call(&draft).await, refused("invalid"));
+    assert_eq!(f.post(&draft).await["reply_to"], SECOND);
+    let mut changed = draft.clone();
+    changed["context_message_ids"] = json!([SECOND]);
+    assert_eq!(f.post(&changed).await, refused("invalid"));
+
+    draft["send_id"] = FOLLOW_UP.into();
+    f.state.lock().unwrap().parent["content"] = "a later edit".into();
+    assert_eq!(f.post(&draft).await, refused("stale"));
+    assert_eq!(f.state.lock().unwrap().posts.len(), 1);
+}
+
+#[tokio::test]
+async fn cited_peer_requires_current_admission_revision_and_bot_flag() {
+    for change in [
+        "fresh",
+        "edited",
+        "later",
+        "human_to_bot",
+        "bot_to_human",
+        "system",
+        "revoked",
+    ] {
+        let mut f = Fixture::new().await;
+        let mut original = message(PARENT, "83", "peer input");
+        original["author"]["bot"] = (change != "human_to_bot").into();
+        f.echo(original.clone()).await;
+        f.state.lock().unwrap().parent = original;
+        let mut draft = super::args();
+        draft["context_message_ids"] = json!([PARENT]);
+        match change {
+            "edited" => f.state.lock().unwrap().parent["content"] = "edited".into(),
+            "later" => {
+                let mut raw = message("102", "83", "one more thing");
+                raw["author"]["bot"] = true.into();
+                f.show(raw);
+            }
+            "bot_to_human" => f.state.lock().unwrap().parent["author"]["bot"] = false.into(),
+            "human_to_bot" => f.state.lock().unwrap().parent["author"]["bot"] = true.into(),
+            "system" => f.state.lock().unwrap().parent["author"]["system"] = true.into(),
+            "revoked" => {
+                let path = f.root.path().join("config.toml");
+                let cfg = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("[\"83\"]", "[]");
+                std::fs::write(&path, cfg).unwrap();
+                let port = url::Url::parse(&f.discord.base).unwrap().port().unwrap();
+                f.discord = Arc::new(Discord::loopback(
+                    Arc::new(Config::load(&path, None).unwrap()),
+                    port,
+                ));
+            }
+            _ => (),
+        }
+        let result = f.post(&draft).await;
+        match change {
+            "fresh" => assert_eq!(result["state"], "posted"),
+            "later" => assert_eq!(
+                result,
+                json!({"state":"refused","reason":"stale","message_ids":["102"]})
+            ),
+            "system" | "revoked" => assert_eq!(result, refused("unavailable"), "{change}"),
+            _ => assert_eq!(result, refused("stale"), "{change}"),
+        }
+        assert_eq!(
+            f.state.lock().unwrap().posts.len(),
+            usize::from(change == "fresh")
+        );
+    }
 }
 
 #[tokio::test]
@@ -435,6 +515,57 @@ async fn room_image_uses_the_newest_cited_outbox() {
     let page = f.lookup(SECOND).await;
     assert_eq!(page["entries"][0]["send_id"], SEND);
     assert!(page["entries"][0]["attachment_sha256"].is_string());
+}
+
+#[tokio::test]
+async fn uncited_image_uses_canonical_uuid_or_visible_parent_and_replays_once() {
+    const UUID_IMAGE: &str =
+        "workspace/amused-discord/outbox/81/13202c52-10e4-41f3-97bd-04b986837334/chart.png";
+    const REPLY_IMAGE: &str = "workspace/amused-discord/outbox/81/105/chart.png";
+    for (parent, path, other_path) in [
+        (None, UUID_IMAGE, REPLY_IMAGE),
+        (Some(SECOND), REPLY_IMAGE, UUID_IMAGE),
+    ] {
+        let f = Fixture::new().await;
+        let vm = RoomVm::new(path);
+        let mut request = json!({"channel_id":"81","send_id":SEND.to_uppercase(),
+            "source":{"vm_path":other_path}});
+        if let Some(parent) = parent {
+            request["reply_to"] = parent.into();
+        }
+        let post = async |request: &Value| {
+            f.discord
+                .invoke_scoped(
+                    Some(&f.journal),
+                    Some(&vm),
+                    "discord.post",
+                    request,
+                    Duration::from_secs(8),
+                )
+                .await
+        };
+        assert_eq!(post(&request).await, refused("invalid"));
+        let mut raw = own("110", SEND, "", parent);
+        raw["attachments"] = json!([upload("200")]);
+        f.responses([Some((200, raw))]);
+        request["source"]["vm_path"] = path.into();
+        let receipt = post(&request).await;
+        assert_eq!(receipt["state"], "posted");
+        assert_eq!(receipt["attachments"][0]["id"], "200");
+        request["send_id"] = SEND.into();
+        assert_eq!(post(&request).await, receipt);
+        assert_eq!(*vm.reads.lock().unwrap(), 1);
+        let state = f.state.lock().unwrap();
+        assert_eq!(
+            (
+                state.grants,
+                state.scans,
+                state.message_reads,
+                state.uploads.len()
+            ),
+            (3, 0, 0, 1)
+        );
+    }
 }
 
 #[tokio::test]
@@ -602,39 +733,8 @@ async fn human_reply_to_a_confirmed_part_is_new_input() {
 
 #[tokio::test]
 async fn replies_to_posts_outside_the_conversation_do_not_block() {
-    for kind in ["other_context", "passive", "proactive"] {
+    for kind in ["other_context", "passive", "uncited"] {
         let f = Fixture::new().await;
-        // A proactive opportunity requires a quiet channel, so it comes first.
-        let proactive = (kind == "proactive").then(|| own("99", SEND, "scheduled note", None));
-        if let Some(post) = &proactive {
-            let baseline = f
-                .discord
-                .proactive_baseline(f.route(), Instant::now() + Duration::from_secs(4))
-                .await
-                .unwrap();
-            assert!(
-                f.journal
-                    .offer_proactive(
-                        f.route(),
-                        SEND,
-                        baseline.as_deref(),
-                        DEFAULT_COOLDOWN,
-                        now_seconds()
-                    )
-                    .unwrap()
-            );
-            f.responses([Some((200, post.clone()))]);
-            let result = f
-                .discord
-                .invoke_with_journal(
-                    Some(&f.journal),
-                    "discord.post_proactive",
-                    &json!({"channel_id":"81","opportunity_id":SEND,"text":"scheduled note"}),
-                    Duration::from_secs(4),
-                )
-                .await;
-            assert_eq!(result["state"], "posted", "{result}");
-        }
         f.admit(now_seconds());
         f.cite(message(SECOND, "85", "second speaker"));
         f.cite(message("106", "86", "a different thread of talk"));
@@ -659,7 +759,12 @@ async fn replies_to_posts_outside_the_conversation_do_not_block() {
                 f.show(post);
                 "110"
             }
-            _ => "99",
+            _ => {
+                f.responses([Some((200, own("110", SEND, CONTENT, None)))]);
+                let request = json!({"channel_id":"81","send_id":SEND,"text":CONTENT});
+                assert_eq!(f.post(&request).await["state"], "posted");
+                "110"
+            }
         };
         f.cite(reply_to_post("111", "90", "about that post", target));
         f.responses([Some((200, own("112", FOLLOW_UP, CONTENT, None)))]);

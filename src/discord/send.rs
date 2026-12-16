@@ -6,7 +6,7 @@ use super::{
 };
 use crate::config::valid_vm_path;
 use crate::intake::author_revision_in_guild;
-use crate::journal::{ExpectedFile, Journal, MAX_CONTEXT, StagedUpload};
+use crate::journal::{ExpectedFile, Journal, MAX_CONTEXT, PostDispatch, StagedUpload};
 use crate::media::{ImageError, PreparedImage};
 use crate::vm_source::{InvalidImageSource, VmSource};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,8 +18,6 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
-
-mod proactive;
 
 const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 const MAX_SUBSEQUENT: usize = 50;
@@ -50,8 +48,8 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    fn in_scope(&self, channel: &str, parent: &str) -> bool {
-        let prefix = format!("workspace/amused-discord/outbox/{channel}/{parent}/");
+    fn in_scope(&self, channel: &str, outbox: &str) -> bool {
+        let prefix = format!("workspace/amused-discord/outbox/{channel}/{outbox}/");
         valid_vm_path(self.vm_path)
             && self
                 .vm_path
@@ -60,8 +58,13 @@ impl Source<'_> {
     }
 }
 
-/// The visible Discord parent is optional. Every draft cites recent human
-/// messages in ascending ID order, including that parent when present.
+#[derive(PartialEq, Eq)]
+enum Command {
+    Send,
+    Post,
+}
+
+/// The visible reply parent is independent of the ordered freshness citations.
 struct Draft<'a> {
     parent: Option<&'a str>,
     context: Vec<&'a str>,
@@ -70,29 +73,30 @@ struct Draft<'a> {
 }
 
 impl<'a> Draft<'a> {
-    fn parse(args: SendArgs<'a>) -> Option<Self> {
+    fn parse(args: SendArgs<'a>, command: Command, send_id: &str) -> Option<Self> {
         let parent = args.reply_to;
         if parent.is_some_and(|p| !valid_id(p)) {
             return None;
         }
         let mut context = match args.context_message_ids {
+            Some(ids) if ids.is_empty() => return None,
             Some(ids) => ids,
-            None => vec![parent?],
+            None if command == Command::Send => vec![parent?],
+            None => vec![],
         };
-        if context.is_empty()
-            || context.len() > MAX_CONTEXT
-            || !context.iter().all(|id| valid_id(id))
-        {
+        if context.len() > MAX_CONTEXT || !context.iter().all(|id| valid_id(id)) {
             return None;
         }
         context.sort_unstable_by_key(|id| id.parse::<u64>().expect("checked Discord ID"));
         // valid_id excludes leading zeros, so equal IDs are equal strings.
         if context.windows(2).any(|pair| pair[0] == pair[1])
-            || parent.is_some_and(|p| !context.contains(&p))
+            || (command == Command::Send && parent.is_some_and(|p| !context.contains(&p)))
         {
             return None;
         }
-        let outbox = parent.unwrap_or_else(|| context.last().expect("nonempty context"));
+        let outbox = parent
+            .or_else(|| context.last().copied())
+            .unwrap_or(send_id);
         if (args.source.is_none() && args.text.trim().is_empty())
             || args.text.chars().count() > 2000
             || args
@@ -115,7 +119,10 @@ impl<'a> Draft<'a> {
         let session = route.session_id.to_string();
         let channel = &route.channel_id;
         // A direct reply citing only its parent must replay older reservations.
-        match self.parent.filter(|_| self.context.len() == 1) {
+        match self
+            .parent
+            .filter(|parent| self.context.as_slice() == [*parent])
+        {
             Some(parent) => serde_json::to_writer(
                 &mut digest,
                 &(&route.guild_id, channel, &session, parent, self.text),
@@ -181,7 +188,7 @@ fn unavailable(_: anyhow::Error) -> Value {
 enum Phase {
     Checking,
     RateLimited,
-    Posting,
+    Posting(i64),
     Settled,
 }
 
@@ -208,16 +215,18 @@ impl Attempt<'_> {
 
     // A Gateway receipt can win while the HTTP response is missing or invalid.
     fn finish(&mut self, refusal: Value) -> Value {
-        let outcome = if self.phase == Phase::Posting {
-            json!({"state":"unknown"})
-        } else {
-            refusal
+        let (outcome, dispatched_us) = match self.phase {
+            Phase::Posting(start) => (json!({"state":"unknown"}), start),
+            _ => (refusal, crate::now_micros()),
         };
         self.phase = Phase::Settled;
-        match self
-            .journal
-            .finish_send(self.route, &self.send_id, &outcome, now_seconds())
-        {
+        match self.journal.finish_attempt(
+            self.route,
+            &self.send_id,
+            &outcome,
+            now_seconds(),
+            dispatched_us,
+        ) {
             Ok(stored) => stored,
             Err(_) => {
                 eprintln!("Could not settle Discord send attempt.");
@@ -269,10 +278,11 @@ impl Attempt<'_> {
                 .map_err(|e| e.response())?;
             return Ok(None); // Recheck freshness after the wait.
         }
+        // The durable commit can itself block past the earliest citation.
         if expires_at.is_some_and(|expiry| now_seconds() >= expiry) {
             return Err(refused("expired"));
         }
-        self.phase = Phase::Posting;
+        self.phase = Phase::Posting(crate::now_micros());
         let response = request.send().await.map_err(|error| {
             if error.is_connect() {
                 self.phase = Phase::Checking;
@@ -329,7 +339,7 @@ impl Drop for Attempt<'_> {
         let reason = match self.phase {
             Phase::Settled => return,
             Phase::Checking => "interrupted_before_post",
-            Phase::RateLimited | Phase::Posting => "unavailable",
+            Phase::RateLimited | Phase::Posting(_) => "unavailable",
         };
         self.finish(refused(reason));
     }
@@ -386,6 +396,29 @@ impl Discord {
         deadline: Instant,
         vm: Option<&dyn VmSource>,
     ) -> Value {
+        self.create_message(journal, args, deadline, vm, Command::Send)
+            .await
+    }
+
+    pub(super) async fn post_text(
+        &self,
+        journal: &Journal,
+        args: &Value,
+        deadline: Instant,
+        vm: Option<&dyn VmSource>,
+    ) -> Value {
+        self.create_message(journal, args, deadline, vm, Command::Post)
+            .await
+    }
+
+    async fn create_message(
+        &self,
+        journal: &Journal,
+        args: &Value,
+        deadline: Instant,
+        vm: Option<&dyn VmSource>,
+        command: Command,
+    ) -> Value {
         if ["source", "reply_to", "context_message_ids"]
             .iter()
             .any(|key| args.get(key).is_some_and(Value::is_null))
@@ -402,7 +435,8 @@ impl Discord {
         let Ok(uuid) = Uuid::parse_str(args.send_id) else {
             return Failure::Invalid.response();
         };
-        let Some(draft) = Draft::parse(args) else {
+        let send_id = uuid.to_string();
+        let Some(draft) = Draft::parse(args, command, &send_id) else {
             return Failure::Invalid.response();
         };
         let access = match self.channel_access(route, deadline).await {
@@ -412,7 +446,6 @@ impl Discord {
         if Instant::now() >= deadline {
             return Failure::Unavailable.response();
         }
-        let send_id = uuid.to_string();
         match journal.reserve_context_send(
             route,
             draft.parent,
@@ -438,12 +471,12 @@ impl Discord {
             return attempt.finish(Failure::Filtered.response());
         }
         let nonce = URL_SAFE_NO_PAD.encode(uuid.as_bytes());
-        let run = self.post_reply(&mut attempt, &draft, &nonce, access, deadline, vm);
+        let run = self.dispatch_message(&mut attempt, &draft, &nonce, access, deadline, vm);
         let result = timeout_at(deadline, run).await;
         attempt.settle(result)
     }
 
-    async fn post_reply(
+    async fn dispatch_message(
         &self,
         attempt: &mut Attempt<'_>,
         draft: &Draft<'_>,
@@ -460,8 +493,6 @@ impl Discord {
             "content":draft.text, "nonce": nonce, "enforce_nonce":true,
             "allowed_mentions":{"parse":[]}, "flags":SUPPRESS_NOTIFICATIONS
         });
-        // Only a visible parent becomes a Discord reference. Other cited
-        // sources authorize the post without appearing in it.
         if let Some(parent) = draft.parent {
             payload["message_reference"] = json!({"type":0, "channel_id":route.channel_id,
                 "message_id":parent, "fail_if_not_exists":true});
@@ -540,20 +571,23 @@ impl Discord {
             if Instant::now() >= deadline {
                 return Err(Failure::Unavailable.response());
             }
-            if !attempt
+            let expires_at = match attempt
                 .journal
-                .start_context_post(
+                .dispatch_post(
                     route,
                     &attempt.send_id,
                     &revisions,
                     staged.as_ref().map(|s| &s.upload),
-                    now_seconds(),
+                    self.config.post_rate_limit_per_minute(&route.channel_id),
+                    crate::now_micros,
                 )
                 .map_err(unavailable)?
             {
-                return Err(attempt.changed(sources));
-            }
-            let Some(raw) = attempt.post(request, deadline, None).await? else {
+                PostDispatch::Ready(expires_at) => expires_at,
+                PostDispatch::Changed => return Err(attempt.changed(sources)),
+                PostDispatch::RateLimited => return Err(refused("rate_limited")),
+            };
+            let Some(raw) = attempt.post(request, deadline, expires_at).await? else {
                 access = self
                     .channel_access(route, deadline)
                     .await
@@ -606,6 +640,9 @@ impl Discord {
         bot: &str,
         deadline: Instant,
     ) -> SendResult<Vec<(&'c str, String)>> {
+        let Some(&oldest) = sources.first() else {
+            return Ok(Vec::new());
+        };
         for source in sources {
             let state = journal
                 .target_state(route, source, now_seconds())
@@ -614,7 +651,6 @@ impl Discord {
                 return Err(refused(state));
             }
         }
-        let oldest = *sources.first().ok_or_else(|| Failure::Invalid.response())?;
         let raw = self
             .get_message(route, oldest, deadline)
             .await
@@ -664,7 +700,7 @@ impl Discord {
         Ok(revisions)
     }
 
-    /// One cited message must still be the admitted live human create.
+    /// Each source must still match its admission and current author policy.
     /// Returns its author and current revision.
     fn verified_source(
         &self,
@@ -684,13 +720,14 @@ impl Discord {
         {
             return Err(Failure::Filtered.response());
         }
-        let body = project(raw, route, None, bot, &self.config)
+        let body = crate::message::project_fields(raw, route, None, bot, &self.config)
+            .and_then(|body| crate::message::finish_projection(body, None))
             .ok_or_else(|| Failure::Unavailable.response())?;
         let author = body["author_id"]
             .as_str()
             .ok_or_else(|| Failure::Unavailable.response())?;
         if body["event"] != "create"
-            || body["author_is_bot"] != false
+            || (body["author_is_bot"] == true && body["is_agent_trigger"] != true)
             || !matches!(body["type"].as_u64(), Some(0 | 19))
             || journal
                 .admitted_author(route, id)
@@ -699,6 +736,10 @@ impl Discord {
                 != Some(author)
         {
             return Err(Failure::Unavailable.response());
+        }
+        if journal.target_is_bot(route, id).map_err(unavailable)? != body["author_is_bot"].as_bool()
+        {
+            return Err(refused("stale"));
         }
         let revision =
             author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&route.guild_id));
@@ -772,6 +813,39 @@ impl Discord {
             return Err(outcome);
         }
         Ok(())
+    }
+
+    /// A standalone receipt carries nonblank text, one upload, or both.
+    pub(crate) fn is_standalone_post(raw: &Value) -> bool {
+        const CROSSPOST_OR_SNAPSHOT: u64 = 1 | 2 | (1 << 14);
+        let attachments = match raw.get("attachments") {
+            None => &[][..],
+            Some(Value::Array(files)) => files,
+            Some(_) => return false,
+        };
+        let Some(text) = raw["content"].as_str() else {
+            return false;
+        };
+        let valid_content = match attachments {
+            [] => !text.trim().is_empty(),
+            [file] => file["id"].as_str().is_some_and(valid_id),
+            _ => false,
+        };
+        raw["type"] == 0
+            && valid_content
+            && raw["author"].get("bot").is_none_or(|flag| flag == true)
+            && raw["message_reference"].is_null()
+            && raw["referenced_message"].is_null()
+            && raw["poll"].is_null()
+            && ["message_snapshots", "components", "sticker_items"]
+                .iter()
+                .all(|key| {
+                    raw.get(key)
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+                })
+            && raw
+                .get("flags")
+                .is_none_or(|v| v.as_u64().is_some_and(|f| f & CROSSPOST_OR_SNAPSHOT == 0))
     }
 
     pub(crate) fn is_own_post(raw: &Value, route: &Route, bot: &str, parent: Option<&str>) -> bool {

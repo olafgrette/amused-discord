@@ -107,14 +107,14 @@ fn only_a_linked_ordinary_reply_and_the_current_live_author_revision_authorize_c
 }
 
 #[test]
-fn a_refused_draft_or_a_confirmed_standalone_cannot_authorize_a_note() {
+fn an_uncited_confirmed_post_can_use_a_live_human_source_but_a_refused_draft_cannot() {
     let (_dir, j, r) = setup();
-    assert!(j.offer_proactive(&r, SEND, None, 0, NOW).unwrap());
     assert_eq!(
-        j.reserve_proactive(&r, SEND, "standalone", NOW).unwrap(),
-        ProactiveReservation::Claimed { latest: None },
+        j.reserve_context_send(&r, None, &[], SEND, "standalone", NOW)
+            .unwrap(),
+        None
     );
-    assert!(j.start_proactive_post(&r, SEND, NOW).unwrap());
+    assert!(j.start_context_post(&r, SEND, &[], None, NOW).unwrap());
     let mut post = envelope(&r, "posted", "90");
     post["author_id"] = BOT.into();
     post["reply_to"] = Value::Null;
@@ -125,7 +125,7 @@ fn a_refused_draft_or_a_confirmed_standalone_cannot_authorize_a_note() {
     );
     j.enqueue(&r, REV, &envelope(&r, "create", "30"), NOW)
         .unwrap();
-    assert_eq!(apply(&j, &r, NOTE, add(None), NOW), refused("unavailable"));
+    assert_eq!(apply(&j, &r, NOTE, add(None), NOW)["state"], "added");
     let cancelled = Uuid::from_u128(82).to_string();
     j.reserve_send(&r, "30", &cancelled, "draft", NOW).unwrap();
     j.finish_send(&r, &cancelled, &refused("stale"), NOW)
@@ -135,7 +135,7 @@ fn a_refused_draft_or_a_confirmed_standalone_cannot_authorize_a_note() {
             .unwrap(),
         refused("unavailable"),
     );
-    assert!(j.note_candidates(&r, &[], NOW).unwrap().is_empty());
+    assert_eq!(j.note_candidates(&r, &[], NOW).unwrap().len(), 1);
 }
 
 #[test]

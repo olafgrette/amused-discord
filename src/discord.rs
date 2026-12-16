@@ -218,14 +218,14 @@ impl Discord {
         }
         if matches!(
             command,
-            "discord.send" | "discord.post_proactive" | "discord.edit" | "discord.delete"
+            "discord.send" | "discord.post" | "discord.edit" | "discord.delete"
         ) {
             let Some(journal) = journal else {
                 return Failure::Unavailable.response();
             };
             let result = match command {
                 "discord.send" => self.send_text(journal, args, deadline, vm).await,
-                "discord.post_proactive" => self.post_proactive(journal, args, deadline).await,
+                "discord.post" => self.post_text(journal, args, deadline, vm).await,
                 _ => self.change_post(journal, command, args, deadline).await,
             };
             return self.receipt_view(result);
@@ -243,6 +243,10 @@ impl Discord {
                         deadline,
                     )
                     .await
+                }
+                "discord.read" if args.get("send_id").is_some() => {
+                    self.recover_post(journal.ok_or(Failure::Unavailable)?, args, deadline)
+                        .await
                 }
                 "discord.read" => {
                     let read = ReadArgs::deserialize(args).map_err(|_| Failure::Invalid)?;
@@ -385,6 +389,19 @@ impl Discord {
                     }
                     return Ok(DeliveryView::Withhold { state, edited_at });
                 };
+                // Recheck the peer policy after restart. A bot that was
+                // background traffic at intake cannot become a new trigger.
+                if queued["author_is_bot"] != body["author_is_bot"] {
+                    return Ok(DeliveryView::Withhold {
+                        state: "unavailable",
+                        edited_at,
+                    });
+                }
+                if queued["event"] != "create" || queued["is_agent_trigger"] != true {
+                    body.as_object_mut()
+                        .expect("projected message")
+                        .remove("is_agent_trigger");
+                }
                 // A REST row can omit the referenced message. Its author is
                 // immutable, so a verified same-parent bot reply still addresses us.
                 if body["event"] == "create"

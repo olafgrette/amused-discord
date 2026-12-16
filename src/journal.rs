@@ -16,14 +16,11 @@ use sha2::{Digest, Sha256};
 use crate::config::{Route, valid_id};
 
 mod outbound;
-pub(crate) mod proactive;
 pub(crate) mod scratchpad;
-pub(crate) use outbound::MAX_CONTEXT;
 pub use outbound::{ExpectedFile, StagedUpload};
-pub use proactive::ProactiveReservation;
+pub(crate) use outbound::{MAX_CONTEXT, PostDispatch};
 
 const LIFETIME: i64 = 15 * 60;
-pub(crate) const PROACTIVE_TTL: i64 = 15 * 60;
 const RETENTION: i64 = 7 * 24 * 60 * 60;
 const BACKLOG: i64 = 128;
 const DATABASE_BYTES: i64 = 256 * 1024 * 1024;
@@ -31,6 +28,7 @@ const DATABASE: &str = "journal.sqlite3";
 
 pub struct Journal {
     db: Mutex<Connection>,
+    unsettled: Mutex<Vec<outbound::Settlement>>,
     // Drop the SQLite connection before releasing the process lock.
     _lock: File,
 }
@@ -192,14 +190,32 @@ impl Journal {
         }
         Ok(Self {
             db: Mutex::new(db),
+            unsettled: Mutex::new(Vec::new()),
             _lock: lock,
         })
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.db
+        let mut db = self
+            .db
             .lock()
-            .map_err(|_| anyhow!("journal mutex poisoned"))
+            .map_err(|_| anyhow!("journal mutex poisoned"))?;
+        // A failed commit must not leave an in-flight rate slot occupied
+        // forever. Retry only local outcomes before handing out the connection.
+        // New reservations wait so only existing writers can add to this list.
+        let mut pending = self
+            .unsettled
+            .lock()
+            .map_err(|_| anyhow!("settlement mutex poisoned"))?;
+        if !pending.is_empty() {
+            let tx = db.transaction()?;
+            for outcome in pending.iter() {
+                outcome.apply(&tx)?;
+            }
+            tx.commit()?;
+            pending.clear();
+        }
+        Ok(db)
     }
 
     // Purge first so a replay after the retention window and a stale head at
@@ -224,8 +240,7 @@ impl Journal {
              WHERE state = 'pending' AND expires_at <= ?1",
             [now],
         )?;
-        outbound::prune(&tx, now.saturating_sub(RETENTION))?;
-        proactive::prune(&tx, now)?;
+        outbound::prune(&tx, now)?;
         scratchpad::prune(&tx, now)?;
         let result = op(&tx)?;
         tx.commit()?;
@@ -343,9 +358,6 @@ impl Journal {
             .as_str()
             .filter(|e| matches!(*e, "create" | "posted" | "update" | "delete"))
             .context("invalid envelope event")?;
-        if event == "create" {
-            proactive::observe_create(tx, route, Some(message), now)?;
-        }
         let author = match &body["author_id"] {
             Value::Null => None,
             value => Some(
@@ -404,8 +416,9 @@ impl Journal {
         // Discord can replay a create or an edit at the same timestamp. A
         // conflicting source is enough to withdraw its notes even if the
         // envelope itself cannot establish a new delivery order.
+        let trigger_bot = trigger_message(body).then(|| body["author_is_bot"] == true);
         let note_source =
-            body_bearing && human_message(body) && scratchpad::supported_reference(body);
+            body_bearing && trigger_bot == Some(false) && scratchpad::supported_reference(body);
         scratchpad::observe_source(
             tx,
             route,
@@ -415,17 +428,25 @@ impl Journal {
             edited_at.as_deref(),
             now,
         )?;
-        let last: Option<(i64, String, Vec<u8>, Option<String>)> = tx.query_row(
-                "SELECT e.id, e.event, e.revision_hash, d.parent_state
+        let last = tx.query_row(
+                "SELECT e.id, e.event, e.revision_hash, d.parent_state,
+                    e.state='pending' AND e.session_id=?4 AND t.envelope_id IS NOT NULL
+                    AND (t.is_bot IS NOT ?5 OR e.author_id IS NOT ?6)
                  FROM message_observations e LEFT JOIN envelope_details d ON d.id = e.id
+                 LEFT JOIN reply_targets t ON t.envelope_id=e.id
                  WHERE e.guild_id = ?1 AND e.channel_id = ?2 AND e.message_id = ?3 ORDER BY e.id DESC LIMIT 1",
-                params![route.guild_id, route.channel_id, message],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                params![route.guild_id, route.channel_id, message, session, trigger_bot, author],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
-        if let Some((_, last_event, last_revision, last_visibility)) = &last
+        // Author classification is outside the authored revision. A correction
+        // can withdraw a pending trigger even when its text digest is unchanged.
+        let demoted = event == "update" && last.as_ref().is_some_and(|row| row.4);
+        if let Some((_, last_event, last_revision, last_visibility, _)) = &last
             && (creation
                 || last_event == "delete"
-                || (last_revision == &revision_hash[..]
+                || (!demoted
+                    && last_revision == &revision_hash[..]
                     && last_visibility.as_deref() == parent_state
                     && edited_at <= clock
                     && ((!body_bearing && last_event == event)
@@ -436,7 +457,8 @@ impl Journal {
         // A REST replacement is bound to the pending snapshot it checked.
         // It can confirm a return to an earlier untimed revision. An
         // unsolicited Gateway replay cannot establish that ordering.
-        if body_bearing && expected_id.is_none() && last.is_some() && edited_at == clock {
+        if body_bearing && !demoted && expected_id.is_none() && last.is_some() && edited_at == clock
+        {
             let seen: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM envelopes seen WHERE
                         seen.guild_id = ?1 AND seen.channel_id = ?2 AND seen.message_id = ?3
@@ -473,7 +495,7 @@ impl Journal {
         let (delivery_event, expires, retry_at, retry_delay) = if creation {
             (event, create_expiry(tx, body, now)?, now, 1)
         } else if let Some((expires, retry_at, retry_delay)) =
-            pending_human_create(tx, route, body)?
+            pending_trigger_create(tx, route, body)?
         {
             ("create", expires, retry_at, retry_delay)
         } else {
@@ -482,6 +504,13 @@ impl Journal {
         let mut outgoing = std::borrow::Cow::Borrowed(body);
         if delivery_event != event {
             outgoing.to_mut()["event"] = delivery_event.into();
+        }
+        if delivery_event == "update" && outgoing.get("is_agent_trigger").is_some() {
+            outgoing
+                .to_mut()
+                .as_object_mut()
+                .expect("validated envelope")
+                .remove("is_agent_trigger");
         }
         if !body_bearing {
             // An invalidation carries identity and visibility only. In particular,
@@ -529,20 +558,23 @@ impl Journal {
                 params![id, edited_at, parent_state],
             )?;
         }
-        if delivery_event == "create" && human_message(body) && author.is_some() {
+        if delivery_event == "create"
+            && let Some(is_bot) = trigger_bot
+            && author.is_some()
+        {
             if event == "create" && expected_id.is_none() {
                 tx.execute(
-                    "INSERT INTO reply_targets (envelope_id, created_at) VALUES (?1, ?2)",
-                    params![id, body["timestamp"].as_str()],
+                    "INSERT INTO reply_targets (envelope_id, created_at, is_bot) VALUES (?1, ?2, ?3)",
+                    params![id, body["timestamp"].as_str(), is_bot],
                 )?;
             } else {
                 // A correction can inherit an existing admission only while the old
                 // create is still unsent. A legacy queue row alone grants no authority.
-                tx.execute("UPDATE reply_targets SET envelope_id = ?1 WHERE used = 0
+                tx.execute("UPDATE reply_targets SET envelope_id = ?1 WHERE used = 0 AND is_bot=?7
                         AND envelope_id IN (SELECT id FROM envelopes WHERE guild_id = ?2 AND channel_id = ?3
                           AND session_id = ?4 AND message_id = ?5 AND author_id = ?6 AND state = 'pending'
                           AND event = 'create' AND id < ?1)",
-                        params![id, route.guild_id, route.channel_id, session, message, author])?;
+                        params![id, route.guild_id, route.channel_id, session, message, author, is_bot])?;
             }
             if !note_source {
                 tx.execute(
@@ -961,9 +993,10 @@ fn create_expiry(tx: &Transaction<'_>, body: &Value, now: i64) -> Result<i64> {
         .saturating_add(LIFETIME))
 }
 
-fn human_message(body: &Value) -> bool {
+fn trigger_message(body: &Value) -> bool {
     body["v"] == 1
-        && body["author_is_bot"] == false
+        && (body["author_is_bot"] == false
+            || (body["author_is_bot"] == true && body["is_agent_trigger"] == true))
         && matches!(body["type"].as_u64(), Some(0 | 19))
         && body["is_direct_address"].is_boolean()
         && body["is_owner_message"].is_boolean()
@@ -971,14 +1004,14 @@ fn human_message(body: &Value) -> bool {
         && body.get("context_state").is_none()
 }
 
-// Only a still-pending human create on the same destination can carry its
-// reply eligibility forward. Every invalidation has already settled that row.
-fn pending_human_create(
+// Preserve the first delivery even when an outbound attempt already used
+// the citation. Only an unused admission may move to the new revision.
+fn pending_trigger_create(
     tx: &Transaction<'_>,
     route: &Route,
     update: &Value,
 ) -> Result<Option<(i64, i64, i64)>> {
-    if update["event"] != "update" || !human_message(update) {
+    if update["event"] != "update" || !trigger_message(update) {
         return Ok(None);
     }
     let prior: Option<(String, i64, i64, i64)> = tx
@@ -999,7 +1032,11 @@ fn pending_human_create(
     let Some((body, expires, retry_at, retry_delay)) = prior else {
         return Ok(None);
     };
-    Ok(human_message(&serde_json::from_str(&body)?).then_some((expires, retry_at, retry_delay)))
+    let original: Value = serde_json::from_str(&body)?;
+    Ok(
+        (trigger_message(&original) && original["author_is_bot"] == update["author_is_bot"])
+            .then_some((expires, retry_at, retry_delay)),
+    )
 }
 
 // Test eligibility after selecting the oldest live row so a delayed retry or

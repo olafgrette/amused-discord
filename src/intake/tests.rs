@@ -1,6 +1,5 @@
 use super::*;
-use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
-use crate::journal::Delivery;
+use crate::journal::{Delivery, PostDispatch};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -84,7 +83,7 @@ impl Fixture {
             muse_skills_dir = "skills"
             private_phrases = ["withheld"]
             [guilds."8000"]
-            proactive_channels = ["8100"]
+            agent_bot_ids = {"8100" = ["8301", "8400"]}
             [guilds."8000".channels]
             "8100" = "502975d7-ae79-4320-b154-5af11414b775"
             "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13"
@@ -181,9 +180,8 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn scoped_creates_count_even_when_their_projection_is_withheld() {
-    let now = crate::now_seconds();
-    let id = (((now - 30) * 1000 - 1_420_070_400_000) << 22).to_string();
+async fn withheld_creates_keep_their_contents_out_of_the_journal() {
+    let id = "8200";
     for (author, webhook, message_id) in [
         (json!({"id":OWNER}), Value::Null, json!(id)),
         (json!({"id":"8500","bot":true}), Value::Null, json!(id)),
@@ -193,24 +191,13 @@ async fn scoped_creates_count_even_when_their_projection_is_withheld() {
         (json!({"id":OWNER}), Value::Null, json!("bad")),
     ] {
         let f = Fixture::new().await;
-        let route = &f.config.routes[CHANNEL];
-        let mut raw = message(&id, OWNER, "withheld body stays private");
+        let mut raw = message(id, OWNER, "withheld body stays private");
         raw["author"] = author;
         raw["webhook_id"] = webhook;
         raw["id"] = message_id;
         f.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
         assert!(f.drain(CHANNEL).is_empty());
-        let offer = "00000000-0000-4000-8000-000000000001";
-        assert!(
-            !f.journal
-                .offer_proactive(route, offer, None, DEFAULT_COOLDOWN, now)
-                .unwrap()
-        );
-        assert!(
-            f.journal
-                .offer_proactive(&f.config.routes["8101"], offer, None, DEFAULT_COOLDOWN, now)
-                .unwrap()
-        );
+        assert!(f.drain("8101").is_empty());
         let db = std::fs::read(f._dir.path().join("state/journal.sqlite3")).unwrap();
         assert!(
             !db.windows(b"withheld body".len())
@@ -276,33 +263,117 @@ async fn mixed_creates_use_only_the_outer_route_and_author() {
     assert_eq!(rows[2]["reply_to"], "8200");
     assert_eq!(rows[2]["is_owner_message"], false);
     assert_eq!(rows[3]["is_direct_address"], false);
+    assert!(rows.iter().all(|row| row.get("is_agent_trigger").is_none()));
     let rows = f.drain("8101");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["is_owner_message"], false);
     assert_eq!(rows[0]["is_direct_address"], true);
+    assert!(rows[0].get("is_agent_trigger").is_none());
     assert_eq!(rows[0]["reference_kind"], "cross_channel");
     assert!(rows[0].get("reply_context").is_none());
 }
 
 #[tokio::test]
-async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
-    use crate::journal::ProactiveReservation::{Claimed, Outcome};
+async fn only_configured_live_peer_messages_trigger_in_their_own_channel() {
+    let f = Fixture::new().await;
+    let route = &f.config.routes[CHANNEL];
+    let mut peer = message("8200", "8301", "build complete");
+    peer["author"]["bot"] = true.into();
+    peer["author"]["system"] = false.into();
+    assert!(
+        project(&peer, route, None, BOT, &f.config)
+            .unwrap()
+            .get("is_agent_trigger")
+            .is_none()
+    );
+    let mut reply = peer.clone();
+    reply["id"] = "8201".into();
+    reply["type"] = 19.into();
+    reply["mentions"] = json!([{"id":BOT}]);
+    let mut system = peer.clone();
+    system["id"] = "8202".into();
+    system["author"]["system"] = true.into();
+    let mut pin = peer.clone();
+    pin["id"] = "8203".into();
+    pin["type"] = 6.into();
+    let mut thread = peer.clone();
+    thread["id"] = "8204".into();
+    thread["channel_id"] = "8101".into();
+    let mut webhook = peer.clone();
+    webhook["id"] = "8205".into();
+    webhook["webhook_id"] = "8500".into();
+    let mut human = message("8206", "8301", "human message");
+    human["is_agent_trigger"] = true.into();
+    f.ingest(
+        [peer, reply, system, pin, thread, webhook, human]
+            .into_iter()
+            .map(|raw| event("MESSAGE_CREATE", raw))
+            .collect(),
+    )
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 5);
+    assert!(rows[..4].iter().all(|row| row["author_is_bot"] == true));
+    assert_eq!(rows[4]["author_is_bot"], false);
+    assert_eq!(rows[0]["is_agent_trigger"], true);
+    assert_eq!(rows[0]["is_direct_address"], false);
+    assert_eq!(rows[1]["is_agent_trigger"], true);
+    assert_eq!(rows[1]["is_direct_address"], true);
+    assert!(
+        rows[2..]
+            .iter()
+            .all(|row| row.get("is_agent_trigger").is_none())
+    );
+    let thread = f.drain("8101");
+    assert_eq!(thread.len(), 1);
+    assert_eq!(thread[0]["author_is_bot"], true);
+    assert!(thread[0].get("is_agent_trigger").is_none());
+}
 
+#[tokio::test]
+async fn a_peer_edit_retains_the_trigger_only_before_first_delivery() {
+    let f = Fixture::new().await;
+    let mut peer = message("8200", "8301", "pending");
+    peer["author"]["bot"] = true.into();
+    f.ingest(vec![event("MESSAGE_CREATE", peer.clone())]).await;
+    peer["content"] = "corrected".into();
+    peer["edited_timestamp"] = "2026-12-05T20:01:00.000001Z".into();
+    f.ingest(vec![event("MESSAGE_UPDATE", peer.clone())]).await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event"], "create");
+    assert_eq!(rows[0]["text"], "corrected");
+    assert_eq!(rows[0]["author_is_bot"], true);
+    assert_eq!(rows[0]["is_agent_trigger"], true);
+    peer["content"] = "later correction".into();
+    peer["edited_timestamp"] = "2026-12-05T20:02:00.000001Z".into();
+    f.ingest(vec![event("MESSAGE_UPDATE", peer)]).await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event"], "update");
+    assert_eq!(rows[0]["author_is_bot"], true);
+    assert!(rows[0].get("is_agent_trigger").is_none());
+}
+
+#[tokio::test]
+async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
     let f = Fixture::new().await;
     let route = &f.config.routes[CHANNEL];
     let now = crate::now_seconds();
     let id = "13202c52-10e4-41f3-97bd-04b986837334";
     let draft = "safe draft";
-    assert!(
+    let reserve = || {
         f.journal
-            .offer_proactive(route, id, None, DEFAULT_COOLDOWN, now)
+            .reserve_context_send(route, None, &[], id, draft, now)
             .unwrap()
-    );
+    };
+    assert_eq!(reserve(), None);
     assert!(matches!(
-        f.journal.reserve_proactive(route, id, draft, now).unwrap(),
-        Claimed { .. }
+        f.journal
+            .dispatch_post(route, id, &[], None, 30, || now * 1_000_000)
+            .unwrap(),
+        PostDispatch::Ready(None)
     ));
-    assert!(f.journal.start_proactive_post(route, id, now).unwrap());
     let mut raw = message("8200", BOT, "https://example.test/withheld");
     raw["author"]["bot"] = true.into();
     raw["nonce"] = "EyAsUhDkQfOXvQS5hoNzNA".into();
@@ -318,6 +389,8 @@ async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
             ("message_snapshots", json!({})),
             ("flags", json!("invalid")),
             ("author", json!({"id":BOT,"bot":false})),
+            ("nonce", json!("EyAsUhDkQfOXvQS5hoNzNA==")),
+            ("nonce", json!("EyAsUhDkQfOXvQS5hoNzNB")),
             ("content", json!(" ")),
             ("poll", json!({"question":{"text":"poll"}})),
             ("components", json!([{"type":2}])),
@@ -338,16 +411,13 @@ async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
                     .as_deref(),
                 Some(BOT)
             );
-            assert_eq!(
-                f.journal.reserve_proactive(route, id, draft, now).unwrap(),
-                Outcome(json!({"state":"pending"}))
-            );
+            assert_eq!(reserve(), Some(json!({"state":"pending"})));
         }
     }
     f.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
     assert_eq!(
-        f.journal.reserve_proactive(route, id, draft, now).unwrap(),
-        Outcome(
+        reserve(),
+        Some(
             json!({"state":"posted","channel_id":CHANNEL,"message_id":"8200","reply_to":null,"context_state":"filtered"})
         )
     );

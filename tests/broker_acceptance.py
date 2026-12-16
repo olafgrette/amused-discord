@@ -34,7 +34,7 @@ from websockets.exceptions import ConnectionClosed
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"discord.list_channels", "discord.read", "discord.fetch_attachment", "discord.react",
-            "discord.send", "discord.edit", "discord.delete", "discord.post_proactive",
+            "discord.send", "discord.edit", "discord.delete", "discord.post",
             "discord.scratchpad"}
 SESSIONS = {
     "8100": "502975d7-ae79-4320-b154-5af11414b775",
@@ -88,8 +88,6 @@ class DiscordPeer:
         self.cdn = {}
         self.uploads = []
         self.lose_post_response = False
-        self.latest_checks = asyncio.Queue()
-        self.release_latest = None
 
     async def websocket(self, ws):
         await ws.send(json.dumps({"op": 10, "d": {"heartbeat_interval": 500}}))
@@ -127,6 +125,35 @@ class DiscordPeer:
     async def create(self, ws, msg):
         await self.dispatch(ws, "MESSAGE_CREATE", msg)
 
+    def post_message(self, channel, payload, attachment):
+        assert payload["enforce_nonce"]
+        assert payload["allowed_mentions"]["parse"] == [] and not payload["allowed_mentions"].get("replied_user", False)
+        assert payload["flags"] & (1 << 12)
+        msg_id = str(1 + max((int(key[1]) for key in self.messages),
+                             default=(int(time.time() * 1000) - 1420070400000) << 22))
+        body = dict(id=msg_id, channel_id=channel, guild_id="8000", author={"id": self.bot_id, "bot": True},
+                    content=payload.get("content", ""), type=0, nonce=payload["nonce"],
+                    edited_timestamp=None, mentions=[], attachments=[], embeds=[],
+                    timestamp=datetime.now(timezone.utc).isoformat())
+        if "message_reference" in payload:
+            ref = payload["message_reference"]
+            assert isinstance(ref, dict) and ref["fail_if_not_exists"]
+            parent = self.messages.get((channel, ref["message_id"]))
+            if parent is None:
+                return 400, {"code": 50035, "message": "Unknown message reference"}
+            body.update(type=19, message_reference={"channel_id": channel, "message_id": parent["id"]},
+                        referenced_message=parent)
+        if attachment is not None:
+            data = attachment.get_payload(decode=True)
+            self.uploads.append(data)
+            body["attachments"] = [{"id": "8602", "filename": attachment.get_filename(),
+                                    "content_type": attachment.get_content_type(),
+                                    "size": len(data), "width": 2, "height": 1}]
+        self.messages[channel, msg_id] = body
+        self.posts.append(body.copy())
+        self.post_payloads.append(payload.copy())
+        return 200, body
+
     async def rest(self, reader, writer):
         headers = (await reader.readuntil(b"\r\n\r\n")).decode()
         method, target, _ = headers.split("\r\n", 1)[0].split()
@@ -157,6 +184,13 @@ class DiscordPeer:
                 status = 404
         elif "authorization: bot offline.fixture" not in headers.lower():
             status = 401
+        elif self.next_rate_limit and self.next_rate_limit[:2] == (method, path):
+            _, _, scope, delay = self.next_rate_limit
+            self.next_rate_limit = None
+            status, body = 429, {"retry_after": delay, "global": scope == "global"}
+            response_headers = f"Retry-After: {delay}\r\nX-RateLimit-Scope: {scope}\r\n"
+            if scope == "global":
+                response_headers += "X-RateLimit-Global: true\r\n"
         elif path == "/applications/@me":
             if self.access_gate:
                 entered, release = self.access_gate
@@ -189,12 +223,7 @@ class DiscordPeer:
             elif path == f"/channels/{channel}/messages" and method == "GET":
                 rows = sorted((msg for (ch, _), msg in self.messages.items() if ch == channel),
                               key=lambda msg: int(msg["id"]))
-                if query == {"limit": ["1"]}:
-                    self.latest_checks.put_nowait(channel)
-                    if self.release_latest is not None:
-                        await self.release_latest.wait()
-                    body = rows[-1:]
-                elif "after" in query:
+                if "after" in query:
                     after = int(query["after"][0])
                     count = int(query["limit"][0])
                     body = [msg for msg in rows if int(msg["id"]) > after][:count][::-1]
@@ -203,30 +232,8 @@ class DiscordPeer:
                     body = [msg for msg in reversed(rows) if before is None or int(msg["id"]) < before]
                     body = body[:int(query["limit"][0])]
             elif path == f"/channels/{channel}/messages" and method == "POST":
-                assert payload["enforce_nonce"]
-                assert payload["allowed_mentions"]["parse"] == [] and not payload["allowed_mentions"].get("replied_user", False)
-                assert payload["flags"] & (1 << 12)
-                msg_id = str(1 + max(int(key[1]) for key in self.messages))
-                body = dict(id=msg_id, channel_id=channel, guild_id="8000", author={"id": self.bot_id, "bot": True},
-                            content=payload.get("content", ""), type=0, nonce=payload["nonce"],
-                            edited_timestamp=None, mentions=[], attachments=[], embeds=[],
-                            timestamp=datetime.now(timezone.utc).isoformat())
-                if "message_reference" in payload:
-                    ref = payload["message_reference"]
-                    assert isinstance(ref, dict) and ref["fail_if_not_exists"]
-                    parent = self.messages[channel, ref["message_id"]]
-                    body.update(type=19, message_reference={"channel_id": channel, "message_id": parent["id"]},
-                                referenced_message=parent)
-                if attachment is not None:
-                    data = attachment.get_payload(decode=True)
-                    self.uploads.append(data)
-                    body["attachments"] = [{"id": "8602", "filename": attachment.get_filename(),
-                                            "content_type": attachment.get_content_type(),
-                                            "size": len(data), "width": 2, "height": 1}]
-                self.messages[channel, msg_id] = body
-                self.posts.append(body.copy())
-                self.post_payloads.append(payload.copy())
-                if self.lose_post_response:
+                status, body = self.post_message(channel, payload, attachment)
+                if status == 200 and self.lose_post_response:
                     self.lose_post_response = False
                     writer.close()
                     await writer.wait_closed()
@@ -249,13 +256,6 @@ class DiscordPeer:
                 status = 404
         else:
             status = 404
-        if self.next_rate_limit and self.next_rate_limit[:2] == (method, path):
-            _, _, scope, delay = self.next_rate_limit
-            self.next_rate_limit = None
-            status, body = 429, {"retry_after": delay, "global": scope == "global"}
-            response_headers = f"Retry-After: {delay}\r\nX-RateLimit-Scope: {scope}\r\n"
-            if scope == "global":
-                response_headers += "X-RateLimit-Global: true\r\n"
         data = body if isinstance(body, bytes) else (b"" if status == 204 else json.dumps(body).encode())
         writer.write(f"HTTP/1.1 {status} test\r\n{response_headers}Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
         await writer.drain()
@@ -317,26 +317,31 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_install_route_deliver_and_recover(self):
         await self.run_fixture()
 
-    async def test_proactive_opportunity(self):
-        await self.run_fixture(proactive=("8100", "8102", "8103"), cooldowns={"8102": 60})
+    async def test_post_without_citations_and_recover(self):
+        await self.run_fixture(case="post", guild_options=(
+            'proactive_channels = ["8101"]\n'
+            'proactive_cooldown_minutes = {"8101" = 60}\n'
+        ))
 
-    async def test_delivery_during_proactive_checks(self):
-        await self.run_fixture(proactive=tuple(map(str, range(8100, 8109))), check_priority=True)
+    async def test_post_peer_triggers_and_context(self):
+        await self.run_fixture(case="peers", guild_options='agent_bot_ids = {"8100" = ["8300"]}\n')
+
+    async def test_post_rolling_limit(self):
+        await self.run_fixture(case="limits", guild_options='post_rate_limit_per_minute = {"8100" = 2}\n')
 
     async def test_scratchpad(self):
-        await self.run_fixture(scratchpad=True)
+        await self.run_fixture(case="scratchpad")
 
     async def test_channel_activity_typing(self):
-        await self.run_fixture(activity=True)
+        await self.run_fixture(case="activity")
 
     async def test_contextual_send_and_followups(self):
-        await self.run_fixture(contextual=True)
+        await self.run_fixture(case="contextual")
 
-    async def run_fixture(self, proactive=(), *, cooldowns=None, check_priority=False, scratchpad=False, activity=False,
-                          contextual=False):
+    async def run_fixture(self, *, case=None, guild_options=""):
         binary = await asyncio.to_thread(test_binary)
         # A single pinned SDK connection supports 32 chat subscriptions.
-        channels = map(str, range(8100, 8133)) if activity else proactive
+        channels = map(str, range(8100, 8133)) if case == "activity" else ()
         peer = DiscordPeer(SESSIONS | {c: str(UUID(int=int(c))) for c in channels if c not in SESSIONS})
         rest = await asyncio.start_server(peer.rest, "127.0.0.1", 0)
         async with rest, serve(peer.websocket, "127.0.0.1", 0) as gateway, asyncio.timeout(150):
@@ -345,22 +350,18 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory(dir=Path(binary).parent) as build, tempfile.TemporaryDirectory() as tmp:
                 binary = shutil.copy2(binary, build)
                 root = Path(tmp)
-                opt_in = f'[guilds."8000"]\nproactive_channels = {json.dumps(proactive)}\n' if proactive else ""
-                if cooldowns:
-                    entries = ", ".join(f'"{channel}" = {minutes}' for channel, minutes in cooldowns.items())
-                    opt_in += f"proactive_cooldown_minutes = {{ {entries} }}\n"
                 (root / "config.toml").write_text(
                     'bot_token = "offline.fixture"\nowner_user_id = "8300"\n'
                     'muse_skills_dir = "workspace/custom-skills"\nprivate_phrases = ["private-fixture", "create"]\n'
-                    + opt_in + '[guilds."8000".channels]\n' +
+                    + '[guilds."8000"]\n' + guild_options + '[guilds."8000".channels]\n' +
                     "".join(f'"{c}" = "{s}"\n' for c, s in peer.sessions.items())
                 )
                 env = dict(os.environ, DISCORD_TEST_ROOT=tmp,
                            DISCORD_TEST_HTTP_PORT=str(rest.sockets[0].getsockname()[1]),
                            DISCORD_TEST_WS=f"ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}")
-                await self.exercise(binary, env, root, peer, proactive, check_priority, scratchpad, activity, contextual)
+                await self.exercise(binary, env, root, peer, case)
 
-    async def exercise(self, binary, env, root, peer, proactive, check_priority, scratchpad, activity, contextual):
+    async def exercise(self, binary, env, root, peer, case):
         host = Host(root)
         shell = ShellCommands(host.providers)
         api = OperatorAPI(host)
@@ -436,7 +437,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             state["catalog"].update(acknowledged=local if ready else [], synchronized=ready)
             if withdrawn.is_set() and not acknowledged:
                 withdrawal_seen.set()
-                state["catalog"].update(acknowledged=[name for name in local if name != "discord.post_proactive"],
+                state["catalog"].update(acknowledged=[name for name in local if name != "discord.post"],
                                         synchronized=True)
             return state
 
@@ -471,7 +472,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 if msg.get("text") == "interrupted send":
                     await held_ack.wait()
                 # Muse receives the message but returns an invalid acknowledgement.
-                lost = msg["event"] == "proactive_opportunity" or msg.get("text") in ("lost receipt", "lost image receipt")
+                lost = msg.get("text") in ("lost receipt", "lost image receipt")
                 response = {} if lost else {
                     "session_id": session_id, "is_thread": True, "message_id": "m-" + msg["message_id"],
                 }
@@ -497,7 +498,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(subscription_attempts, subscriptions.keys())
 
         @asynccontextmanager
-        async def broker(before_ack=None, *, wait_for_gate=True):
+        async def broker(*, wait_for_gate=True):
             nonlocal acknowledged
             acknowledged = False
             gate_checked.clear()
@@ -511,15 +512,14 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
                 self.assertEqual(set(host.providers.commands()), COMMANDS)
                 self.assertEqual(set(shell.specs()), COMMANDS | {"system.run"})
-                send = host.providers.commands()["discord.send"]
-                self.assertEqual({k: v["type"] for k, v in send["required"].items()},
-                                 {"channel_id": "string", "send_id": "string"})
-                self.assertEqual({k: v["type"] for k, v in send["optional"].items()},
-                                 {"reply_to": "string", "context_message_ids": "array",
-                                  "text": "string", "source": "object"})
-                post = host.providers.commands()["discord.post_proactive"]
-                self.assertEqual({k: v["type"] for k, v in post["required"].items()},
-                                 {"channel_id": "string", "opportunity_id": "string", "text": "string"})
+                for name in ("discord.post", "discord.send"):
+                    spec = host.providers.commands()[name]
+                    self.assertEqual({k: v["type"] for k, v in spec["required"].items()},
+                                     {"channel_id": "string", "send_id": "string"})
+                    self.assertEqual({k: v["type"] for k, v in spec["optional"].items()},
+                                     {"reply_to": "string", "context_message_ids": "array",
+                                      "text": "string", "source": "object"})
+                self.assertEqual(host.providers.commands()["discord.read"]["optional"]["send_id"]["type"], "string")
                 spec = host.providers.commands()["discord.scratchpad"]
                 self.assertEqual({k: v["type"] for k, v in spec["required"].items()},
                                  dict.fromkeys(["channel_id", "reply_to", "send_id", "note_id", "action"], "string"))
@@ -532,11 +532,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     result = await host.providers.invoke(command, args, time.monotonic() + 2, host.providers.commands())
                     self.assertEqual(result["payload"], {"state": "refused", "reason": "forbidden"})
                 if wait_for_gate:
-                    async with asyncio.timeout(5 if before_ack else None):
-                        await gate_checked.wait()
+                    await gate_checked.wait()
                 self.assertTrue(chats.empty())
-                if before_ack:
-                    before_ack()
                 acknowledged = True
                 # Run commands against the catalog acknowledged on this simulated Muse link.
                 gadget = SimpleNamespace(registered=asyncio.Event(), _closed=False, owned=lambda: True,
@@ -580,7 +577,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
         with (patch.object(api, "session", return_value=Muse()),
               patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
-            if activity:
+            if case == "activity":
                 async with process() as (ws, _):
                     await self.exercise_channel_activity(peer, broker, subscriptions, shell, unregistered_seen)
                     self.assertTrue(chats.empty())
@@ -593,47 +590,24 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual((await chats.get())["message_id"], mark["id"])
                                 self.assertTrue(all(queue.empty() for queue in subscriptions.values()))
                 return
-            if scratchpad:
+            if case == "scratchpad":
                 async with process() as (ws, _):
                     with closing(sqlite3.connect(root / "state/journal.sqlite3")) as db:
                         await self.exercise_scratchpad(db, ws, peer, broker, chats, message, invoke)
                 return
-            if contextual:
+            if case == "contextual":
                 database = root / "state/journal.sqlite3"
                 await self.exercise_contextual(process, database, peer, broker, chats, epoch, invoke, vm_files, vm_reads)
                 return
-            if proactive:
-                database = root / "state/journal.sqlite3"
-                async with process() as (ws, _):
-                    with closing(sqlite3.connect(database, isolation_level=None)) as db:
-                        if check_priority:
-                            await self.exercise_priority(db, ws, peer, broker, chats, message, proactive, held_ack)
-                            return
-                        args, post_id = await self.exercise_proactive(db, ws, peer, broker, chats, message, invoke)
-                config = root / "config.toml"
-                enabled = config.read_text()
-                disabled = enabled.replace(f'proactive_channels = {json.dumps(proactive)}', 'proactive_channels = []')
-                config.write_text("".join(line for line in disabled.splitlines(keepends=True)
-                                          if not line.startswith("proactive_cooldown_minutes ")))
-                with closing(sqlite3.connect(database, isolation_level=None)) as db:
-                    db.execute("UPDATE proactive_schedules SET next_at=?", (int(time.time()) - 1,))
-                    async with process():
-                        self.assertIsNone(db.execute("SELECT next_at FROM proactive_schedules").fetchone())
-                    config.write_text(enabled)
-                    restart = int(time.time())
-                    async with process() as (ws, _):
-                        mark = message(40, "8101", "re-enabled")
-                        await peer.create(ws, mark)
-                        async with broker():
-                            self.assertEqual((await chats.get())["message_id"], mark["id"])
-                            self.assertEqual((await invoke("post_proactive", **args))["message_id"], post_id)
-                            self.assertEqual(len(peer.posts), 1)
-                            self.assertTrue(peer.latest_checks.empty() and chats.empty())
-                            schedules = dict(db.execute("SELECT channel_id,next_at FROM proactive_schedules"))
-                            self.assertEqual(set(schedules), set(proactive))
-                            for next_at in schedules.values():
-                                self.assertGreaterEqual(next_at, restart + 12 * 3600)
-                                self.assertLessEqual(next_at, int(time.time()) + 24 * 3600)
+            if case == "post":
+                await self.exercise_post(process, broker, peer, chats, invoke, vm_files, vm_reads, root)
+                return
+            if case == "peers":
+                async with process() as (ws, _), broker(wait_for_gate=False):
+                    await self.exercise_peers(ws, peer, chats, message, invoke)
+                return
+            if case == "limits":
+                await self.exercise_limits(process, broker, peer, chats, message, invoke, root)
                 return
             async with process() as (ws, proc):
                 for missing_grant in ("vm.download", "chat.image"):
@@ -1266,73 +1240,6 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((envelope["event"], envelope["message_id"]), (event, message_id))
                 self.assertNotIn("scratchpad", envelope)
 
-    async def exercise_priority(self, db, ws, peer, broker, chats, message, proactive, held_ack):
-        def next_at(channel):
-            return db.execute("SELECT next_at FROM proactive_schedules WHERE channel_id=?", (channel,)).fetchone()[0]
-
-        background, ninth = proactive[:-1], proactive[-1]
-        due = int(time.time()) + 6
-        db.executemany("INSERT INTO proactive_schedules(guild_id,channel_id,session_id,next_at) "
-                       "VALUES ('8000',?,?,?)", [(c, peer.sessions[c], due - 1) for c in background]
-                       + [(ninth, peer.sessions[ninth], due)])
-        peer.release_latest = asyncio.Event()
-        warmup = message(198, ninth, "warm up the connection")
-        await peer.create(ws, warmup)
-        async with broker():
-            self.assertEqual((await chats.get())["message_id"], warmup["id"])
-            try:
-                async with asyncio.timeout(6):
-                    first = await peer.latest_checks.get()
-                # The provider times out each check after five seconds. Require
-                # the ordinary delivery while all eight requests are still held.
-                async with asyncio.timeout(3):
-                    held = [first] + [await peer.latest_checks.get() for _ in background[1:]]
-                    self.assertCountEqual(held, background)
-                    self.assertEqual(next_at(ninth), due)
-                    marker = message(200, ninth, "ordinary traffic during quiet checks")
-                    await peer.create(ws, marker)
-                    received = await chats.get()
-                    self.assertEqual((received["event"], received["message_id"]), ("create", marker["id"]))
-            finally:
-                peer.release_latest.set()
-
-            async with asyncio.timeout(5):
-                offers = [await chats.get() for _ in background]
-                while next_at(ninth) == due:
-                    await asyncio.sleep(0.01)
-            self.assertCountEqual([(o["event"], o["channel_id"]) for o in offers],
-                                  [("proactive_opportunity", c) for c in background])
-            self.assertTrue(peer.latest_checks.empty() and chats.empty())
-
-        # In the reverse case every ordinary delivery is waiting for Muse's
-        # receipt. Leave the due check pending until a delivery finishes.
-        idle, occupied = proactive[0], proactive[1:]
-        due = int(time.time()) + 10
-        db.execute("UPDATE proactive_schedules SET next_at=? WHERE channel_id=?", (due, idle))
-        pending = [message(300 + i, ch, "interrupted send") for i, ch in enumerate(occupied)]
-        expected = {p["id"] for p in pending}
-        for item in pending:
-            await peer.create(ws, item)
-        async with broker():
-            try:
-                async with asyncio.timeout(6):
-                    arrivals = [await chats.get() for _ in pending]
-                self.assertCountEqual([e["message_id"] for e in arrivals], expected)
-                self.assertLess(time.time(), due)
-                await asyncio.sleep(due + 2 - time.time())
-                self.assertEqual(db.execute("SELECT count(*) FROM envelopes WHERE state='in_flight'").fetchone(), (8,))
-                self.assertEqual(next_at(idle), due)
-                self.assertTrue(peer.latest_checks.empty())
-            finally:
-                held_ack.set()
-            async with asyncio.timeout(5):
-                self.assertEqual(await peer.latest_checks.get(), idle)
-                while not expected.issubset(row[0] for row in db.execute("SELECT message_id FROM envelopes WHERE state='accepted'")):
-                    await asyncio.sleep(0.01)
-            self.assertEqual(db.execute("SELECT count(*) FROM proactive_offers WHERE channel_id=?",
-                                        (idle,)).fetchone(), (1,))
-            self.assertTrue(chats.empty())
-
     async def exercise_media_references(self, peer, ws, message, chats, invoke, attachment, vm_root):
         def descriptors(value):
             if isinstance(value, dict):
@@ -1447,167 +1354,251 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused, {"state":"refused", "attachment_id":text_file["id"], "reason":"unavailable"})
         self.assertEqual(peer.requests.count(cdn_request), before)
 
-    async def exercise_proactive(self, db, ws, peer, broker, chats, message, invoke):
-        active_channel, channel, default_channel = "8100", "8102", "8103"
-        enabled = (active_channel, channel, default_channel)
-        # The last speaker posted after even the 45-minute-old dispatch below.
-        old_ms = int(time.time() * 1000) - 40 * 60 * 1000
-        for ch in enabled:
-            old = message(1, ch, "private-fixture history")
-            old.update(id=str(((old_ms - 1420070400000) << 22) + int(ch)),
-                       timestamp=datetime.fromtimestamp(old_ms / 1000, timezone.utc).isoformat())
-            if ch != active_channel:
-                old["author"] = {"id": "8302", "username": "fixture bot", "bot": True}
-            peer.messages[ch, old["id"]] = old
+    async def posted_echo(self, chats, message_id, reply_to):
+        echo = await asyncio.wait_for(chats.get(), 6)
+        self.assertEqual((echo["event"], echo["message_id"], echo["reply_to"]), ("posted", message_id, reply_to))
+        self.assertNotIn("is_agent_trigger", echo)
+        self.assertNotIn("is_direct_address", echo)
+        return echo
 
-        def schedules():
-            return db.execute("SELECT guild_id,channel_id,session_id,next_at FROM proactive_schedules "
-                              "ORDER BY channel_id").fetchall()
+    async def exercise_post(self, process, broker, peer, chats, invoke, vm_files, vm_reads, root):
+        standalone = dict(channel_id="8100", send_id=str(UUID(int=901)), text="The build is ready.")
+        image_id = str(UUID("abcd0000-1234-4321-8765-000000000903"))
+        filename = f"workspace/amused-discord/outbox/8100/{image_id}/chart.png"
+        image = dict(channel_id="8100", send_id=image_id.upper(), source={"vm_path": filename})
+        lookup = dict(channel_id="8100", send_id=image_id)
+        picture = test_png()
+        unavailable = {"state": "refused", "reason": "unavailable"}
+        invalid = {"state": "refused", "reason": "invalid"}
 
-        def schedule(ch, due):
-            self.assertEqual(db.execute("UPDATE proactive_schedules SET next_at=? WHERE channel_id=?",
-                                        (due, ch)).rowcount, 1)
+        # Preserve an overdue legacy schedule in an otherwise empty journal at startup.
+        database = root / "state/journal.sqlite3"
+        database.parent.mkdir(mode=0o700)
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database, isolation_level=None)) as db:
+            db.execute("CREATE TABLE proactive_schedules (guild_id TEXT NOT NULL, "
+                       "channel_id TEXT NOT NULL, session_id TEXT NOT NULL, next_at INTEGER NOT NULL, "
+                       "PRIMARY KEY (guild_id,channel_id,session_id)) WITHOUT ROWID")
+            db.execute("INSERT INTO proactive_schedules VALUES ('8000','8101',?,?)",
+                       (SESSIONS["8101"], int(time.time()) - 60))
 
-        previous_ids = {ch: str(UUID(int=int(ch), version=4)) for ch in (channel, default_channel)}
-
-        def set_previous_dispatch(ch, minutes_ago):
-            previous = int(time.time()) - minutes_ago * 60
-            db.execute("INSERT INTO proactive_offers(id,guild_id,channel_id,session_id,issued_at,expires_at,state,last_dispatch) "
-                       "VALUES (?,'8000',?,?,?,?,'spent',?) ON CONFLICT(id) DO UPDATE SET issued_at=excluded.issued_at,"
-                       "expires_at=excluded.expires_at,last_dispatch=excluded.last_dispatch",
-                       (previous_ids[ch], ch, peer.sessions[ch], previous - 60, previous + 840, previous))
-
-        async def wait_pending(item, event):
-            async with asyncio.timeout(5):
-                while not db.execute("SELECT 1 FROM envelopes WHERE channel_id=? AND message_id=? "
-                                     "AND event=? AND state='pending'", (item["channel_id"], item["id"], event)).fetchone():
-                    await asyncio.sleep(0.01)
-
-        start = int(time.time())
-        marker = message(10, "8101", "ordinary traffic on disabled route")
-        await peer.create(ws, marker)
-        async with broker():
-            self.assertEqual((await chats.get())["message_id"], marker["id"])
-            while len(rows := schedules()) < len(enabled):
-                await asyncio.sleep(0.01)
-            self.assertEqual([row[:3] for row in rows], [("8000", ch, peer.sessions[ch]) for ch in enabled])
-            for _, _, _, next_at in rows:
-                self.assertGreaterEqual(next_at, start + 12 * 3600)
-                self.assertLessEqual(next_at, int(time.time()) + 24 * 3600)
-            self.assertTrue(peer.latest_checks.empty() and chats.empty())
-
-        active = message(20, active_channel, "still talking")
-        await peer.create(ws, active)
-        await wait_pending(active, "create")
-        schedule(active_channel, int(time.time()) - 1)
-        set_previous_dispatch(channel, 45)
-        schedule(channel, int(time.time()) - 1)
-        async with broker():
-            self.assertEqual((await chats.get())["message_id"], active["id"])
-            edit = dict(active, content="still here", edited_timestamp=datetime.now(timezone.utc).isoformat(),
-                        pinned=False, mention_everyone=False, mention_roles=[], attachments=[], embeds=[])
-            await peer.dispatch(ws, "MESSAGE_UPDATE", edit)
-            self.assertEqual((await chats.get())["event"], "update")
-            self.assertEqual(peer.posts, [])
-            await peer.dispatch(ws, "MESSAGE_DELETE", {"guild_id": "8000", "channel_id": active_channel, "id": active["id"]})
-            self.assertEqual((await chats.get())["event"], "delete")
-            async with asyncio.timeout(2):
-                while db.execute("SELECT state FROM envelopes WHERE message_id=? AND event='delete'",
-                                 (active["id"],)).fetchone() != ("accepted",):
-                    await asyncio.sleep(0.01)
-            self.assertGreater(db.execute("SELECT next_at FROM proactive_schedules WHERE channel_id=?",
-                                          (channel,)).fetchone()[0], int(time.time()))
-            self.assertEqual(db.execute("SELECT id FROM proactive_offers WHERE channel_id=?", (channel,)).fetchall(),
-                             [(previous_ids[channel],)])
-            while not peer.latest_checks.empty():
-                self.assertEqual(peer.latest_checks.get_nowait(), channel)
-
-        # All routes are idle and overdue on reconnect. Deletion exposes old
-        # REST history on 8100, but its recent Gateway create still counts.
-        due = int(time.time()) - 60
-        for ch in enabled:
-            schedule(ch, due)
-
-        # The two bot-only routes last posted two hours ago. Only the one
-        # with a 60-minute cooldown may receive and consume a grant now.
-        for ch in (channel, default_channel):
-            set_previous_dispatch(ch, 120)
-
-        def still_overdue():
-            self.assertIsNone(db.execute("SELECT 1 FROM envelopes WHERE body IS NOT NULL").fetchone())
-            self.assertEqual([row[3] for row in schedules()], [due] * len(enabled))
-            self.assertTrue(peer.latest_checks.empty() and chats.empty())
-
-        before = int(time.time())
-        async with broker(before_ack=still_overdue):
-            async with asyncio.timeout(6):
-                offer = await chats.get()
-            opportunity = UUID(offer["opportunity_id"])
-            self.assertEqual(opportunity.version, 4)
-            expiry = offer["expires_at_unix"]
-            self.assertEqual(offer, {"v": 1, "event": "proactive_opportunity", "guild_id": "8000",
-                                    "channel_id": channel, "opportunity_id": str(opportunity), "expires_at_unix": expiry})
-            self.assertGreaterEqual(expiry, before + 900)
-            self.assertLessEqual(expiry, int(time.time()) + 900)
-            args = dict(channel_id=channel, opportunity_id=str(opportunity), text="any plans for tomorrow?")
-            self.assertEqual(await invoke("post_proactive", **(args | {"channel_id": "8101"})),
+        async with process() as (ws, _), broker(wait_for_gate=False):
+            self.assertEqual(peer.messages, {})
+            self.assertEqual(await invoke("read", **lookup), unavailable)
+            for index, fields in enumerate([{}, {"text": " "}, {"text": "x" * 2001},
+                                            {"text": "no citations", "context_message_ids": None},
+                                            {"text": "no citations", "context_message_ids": []},
+                                            {"text": "duplicate", "context_message_ids": ["25", "25"]},
+                                            {"text": "too many", "context_message_ids": list(map(str, range(1, 52)))}]):
+                with self.subTest(fields=fields.keys(), index=index):
+                    self.assertEqual(await invoke("post", channel_id="8100", send_id=str(UUID(int=950 + index)),
+                                                  **fields), invalid)
+            self.assertEqual(await invoke("post", **(standalone | {"channel_id": "9999"})),
                              {"state": "refused", "reason": "forbidden"})
-            # Quiet proactive stays independent of contextual sends: a proactive
-            # UUID cannot be consumed by discord.send and stale history cannot open authority.
-            old_channel_id = next(msg_id for (ch, msg_id) in peer.messages if ch == channel)
-            self.assertEqual(
-                await invoke("send", channel_id=channel, context_message_ids=[old_channel_id],
-                             send_id=str(opportunity), text="hijack proactive"),
-                {"state": "refused", "reason": "invalid"},
-            )
-            self.assertEqual(
-                await invoke("send", channel_id=channel, context_message_ids=[old_channel_id],
-                             send_id=str(UUID(int=999)), text="stale history input"),
-                {"state": "refused", "reason": "unavailable"},
-            )
-            self.assertEqual(peer.posts, [])
-            post = await invoke("post_proactive", **args)
-            self.assertEqual((post["state"], post["text"]), ("posted", args["text"]))
-            self.assertIn("reply_to", post)
-            self.assertIsNone(post["reply_to"])
-            again = await invoke("post_proactive", **args)
-            self.assertEqual((again["state"], again["message_id"]), ("posted", post["message_id"]))
-            self.assertEqual(len(peer.posts), 1)
-            own = peer.posts[0]
-            self.assertEqual((own["type"], own["channel_id"], own["nonce"]),
-                             (0, channel, urlsafe_b64encode(opportunity.bytes).decode().rstrip("=")))
-            self.assertEqual(own["attachments"], [])
-            self.assertNotIn("message_reference", own)
-            self.assertNotIn("message_reference", peer.post_payloads[0])
+            self.assertEqual(await invoke("post", channel_id="8100", send_id=str(UUID(int=912)), text="private-fixture"),
+                             {"state": "refused", "reason": "filtered"})
+            posted = await invoke("post", **standalone)
+            self.assertEqual((posted["state"], posted["text"], posted["reply_to"]), ("posted", standalone["text"], None))
+            own = peer.posts[-1]
+            self.assertEqual((posted["message_id"], own["type"], own["attachments"]), (own["id"], 0, []))
+            nonce = urlsafe_b64encode(UUID(standalone["send_id"]).bytes).decode().rstrip("=")
+            self.assertEqual(own["nonce"], nonce)
+            self.assertNotIn("message_reference", peer.post_payloads[-1])
+            self.assertEqual((await self.posted_echo(chats, own["id"], None))["text"], standalone["text"])
             await peer.create(ws, own)
-            echo = await chats.get()
-            self.assertEqual((echo["event"], echo["message_id"], echo.get("reply_to"), echo["text"]),
-                             ("posted", post["message_id"], None, args["text"]))
-            self.assertNotIn("is_direct_address", echo)
-            self.assertIsNone(db.execute("SELECT 1 FROM proactive_offers WHERE channel_id=?", (active_channel,)).fetchone())
-            self.assertEqual(db.execute("SELECT id FROM proactive_offers WHERE channel_id=?", (default_channel,)).fetchall(),
-                             [(previous_ids[default_channel],)])
-            for _, _, _, next_at in schedules():
-                self.assertGreaterEqual(next_at, before + 12 * 3600)
-                self.assertLessEqual(next_at, int(time.time()) + 24 * 3600)
+            self.assertEqual((await invoke("post", **standalone))["message_id"], own["id"])
+            self.assertEqual(await invoke("post", **(standalone | {"text": "Changed draft"})), invalid)
 
-        # Move the default route's prior dispatch past 24 hours. Reconnect with
-        # ordinary work while the override route's wake acknowledgement is lost.
-        set_previous_dispatch(default_channel, 25 * 60)
-        schedule(default_channel, int(time.time()) - 1)
-        fence = message(30, channel, "back online")
-        await peer.create(ws, fence)
-        async with broker():
-            async with asyncio.timeout(6):
-                deliveries = [await chats.get(), await chats.get()]
-            self.assertCountEqual([(e["event"], e["channel_id"], e.get("message_id")) for e in deliveries],
-                                  [("create", channel, fence["id"]), ("proactive_opportunity", default_channel, None)])
-            self.assertEqual((await invoke("post_proactive", **args))["message_id"], post["message_id"])
-            self.assertEqual(len(peer.posts), 1)
-            self.assertTrue(chats.empty())
-            while not peer.latest_checks.empty():
-                self.assertIn(peer.latest_checks.get_nowait(), (channel, default_channel))
-        return args, post["message_id"]
+            # The only available parent is our own receipt. It carries no citation authority.
+            directed = dict(channel_id="8100", send_id=str(UUID(int=902)), text="One more item.", reply_to=own["id"])
+            result = await invoke("post", **directed)
+            child = peer.posts[-1]["id"]
+            self.assertEqual((result["state"], result["message_id"], result["reply_to"]), ("posted", child, own["id"]))
+            reference = peer.post_payloads[-1]["message_reference"]
+            self.assertEqual(reference["message_id"], own["id"])
+            self.assertIs(reference["fail_if_not_exists"], True)
+            await self.posted_echo(chats, child, own["id"])
+            self.assertEqual((await invoke("post", **directed))["message_id"], child)
+            missing = directed | {"send_id": str(UUID(int=913)), "reply_to": "12345"}
+            self.assertEqual((await invoke("post", **missing))["state"], "refused")
+            self.assertEqual(len(peer.posts), 2)
+
+            # An image-only post scopes the VM path to the canonical UUID when it has no parent or citation.
+            wrong = f"workspace/amused-discord/outbox/8100/{own['id']}/chart.png"
+            self.assertEqual(await invoke("post", **(image | {"source": {"vm_path": wrong}})), invalid)
+            self.assertNotIn(wrong, vm_reads)
+            vm_files[filename] = picture
+            peer.lose_post_response = True
+            self.assertEqual(await invoke("post", **image), {"state": "unknown"})
+            image_post = peer.posts[-1]
+            self.assertEqual(peer.uploads, [picture])
+            del vm_files[filename]
+            self.assertEqual(await invoke("post", **image), {"state": "unknown"})
+            pending = await invoke("read", **lookup)
+            self.assertEqual((pending["state"], pending["send_id"]), ("unknown", image_id))
+            self.assertEqual(await invoke("read", **(lookup | {"channel_id": "8101"})), unavailable)
+            self.assertEqual(len(peer.posts), 3)
+
+        async with process() as (ws, _), broker(wait_for_gate=False):
+            pending = await invoke("read", **lookup)
+            self.assertEqual((pending["state"], pending["send_id"]), ("unknown", image_id))
+            self.assertEqual(await invoke("post", **image), {"state": "unknown"})
+            await peer.create(ws, image_post)
+            await self.posted_echo(chats, image_post["id"], None)
+            recovered = await invoke("read", **lookup)
+            self.assertEqual((recovered["state"], recovered["message_id"], recovered["send_id"]),
+                             ("posted", image_post["id"], image_id))
+            self.assertEqual(recovered["attachment_sha256"], sha256(picture).hexdigest())
+            self.assertEqual((await invoke("post", **image))["message_id"], image_post["id"])
+            for draft, message_id, parent in ((standalone, own["id"], None), (directed, child, own["id"])):
+                receipt = await invoke("read", channel_id="8100", send_id=draft["send_id"])
+                self.assertEqual((receipt["state"], receipt["send_id"], receipt["message_id"], receipt["reply_to"]),
+                                 ("posted", draft["send_id"], message_id, parent))
+            self.assertEqual(vm_reads.count(filename), 1)
+            self.assertEqual(len(peer.posts), 3)
+            # The old scheduler polled once per second. No overdue opportunity should wake Muse.
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(chats.get(), 2.5)
+            self.assertNotIn(("GET", "/channels/8101/messages"), peer.requests)
+
+    async def exercise_peers(self, ws, peer, chats, message, invoke):
+        async def deliver(raw):
+            await peer.create(ws, raw)
+            event = await asyncio.wait_for(chats.get(), 6)
+            self.assertEqual((event["event"], event["message_id"]), ("create", raw["id"]))
+            return event
+
+        def bot(index, user, *, channel="8100", **fields):
+            return dict(message(index, channel, "Automated update"), author={"id": user, "bot": True}) | fields
+
+        passive = bot(100, "8309")
+        cross_channel = bot(110, "8300", channel="8101")
+        system_type = bot(120, "8300", type=6)
+        system_user = bot(130, "8300", author={"id": "8300", "bot": True, "system": True})
+        webhook = bot(140, "8300", webhook_id="8900")
+        for raw in (passive, cross_channel, system_type, system_user):
+            event = await deliver(raw)
+            self.assertIs(event["author_is_bot"], True)
+            self.assertIs(event["is_direct_address"], raw["type"] == 0)
+            self.assertNotIn("is_agent_trigger", event)
+        await peer.create(ws, webhook)
+        human = dict(message(150, "8100", "Review the update."), author={"id": "8301"})
+        event = await deliver(human)
+        self.assertIs(event["author_is_bot"], False)
+        self.assertNotIn("is_agent_trigger", event)
+        for index, raw in enumerate((passive, cross_channel, system_type, system_user, webhook)):
+            denied = await invoke("post", channel_id=raw["channel_id"], send_id=str(UUID(int=1100 + index)),
+                                  context_message_ids=[raw["id"]], text="Using a passive source.")
+            self.assertEqual(denied["state"], "refused", denied)
+        self.assertFalse(peer.posts)
+
+        admitted = bot(160, "8300", mentions=[])
+        event = await deliver(admitted)
+        self.assertIs(event["is_agent_trigger"], True)
+        self.assertIs(event["author_is_bot"], True)
+        self.assertIs(event["is_direct_address"], False)
+        # Parent and citations are independent in post. A passive parent can receive a native reply.
+        draft = dict(channel_id="8100", send_id=str(UUID(int=1120)), context_message_ids=[admitted["id"]],
+                     reply_to=passive["id"], text="The peer confirmed it.")
+        receipt = await invoke("post", **draft)
+        self.assertEqual((receipt["state"], receipt["reply_to"]), ("posted", passive["id"]))
+        await self.posted_echo(chats, receipt["message_id"], passive["id"])
+        self.assertEqual(await invoke("post", **(draft | {"context_message_ids": [human["id"]]})),
+                         {"state": "refused", "reason": "invalid"})
+        denied_note = await invoke("scratchpad", channel_id="8100", reply_to=admitted["id"], send_id=draft["send_id"],
+                                   note_id=str(UUID(int=1121)), action="add", kind="note", text="Bot-only note.")
+        self.assertEqual(denied_note["state"], "refused")
+
+        reply = bot(170, "8300", type=19, mentions=[], referenced_message=peer.posts[-1],
+                    message_reference={"channel_id": "8100", "message_id": receipt["message_id"]})
+        event = await deliver(reply)
+        self.assertIs(event["author_is_bot"], True)
+        self.assertIs(event["is_agent_trigger"], True)
+        self.assertIs(event["is_direct_address"], True)
+        legacy = dict(channel_id="8100", send_id=str(UUID(int=1122)), reply_to=reply["id"], text="Acknowledged.")
+        receipt = await invoke("send", **legacy)
+        self.assertEqual(receipt["state"], "posted", receipt)
+        await self.posted_echo(chats, receipt["message_id"], reply["id"])
+        explicit = await invoke("post", **legacy, context_message_ids=[reply["id"]])
+        self.assertEqual((explicit["state"], explicit["message_id"]), ("posted", receipt["message_id"]))
+        # Without explicit citations post has a different digest, even for the same Discord reference.
+        self.assertEqual(await invoke("post", **legacy), {"state": "refused", "reason": "invalid"})
+
+        fresh = dict(channel_id="8100", send_id=str(UUID(int=1123)), text="Working on the request.",
+                     context_message_ids=[human["id"], admitted["id"], reply["id"]])
+        receipt = await invoke("post", **fresh)
+        self.assertEqual(receipt["state"], "posted", receipt)
+        await self.posted_echo(chats, receipt["message_id"], None)
+        replay = await invoke("send", **(fresh | {"context_message_ids": list(reversed(fresh["context_message_ids"]))}))
+        self.assertEqual((replay["state"], replay["message_id"]), ("posted", receipt["message_id"]))
+        later = dict(message(180, "8100", "Hold the request."), author=human["author"])
+        await deliver(later)
+        stale = await invoke("post", **(fresh | {"send_id": str(UUID(int=1124))}))
+        self.assertEqual(stale, {"state": "refused", "reason": "stale", "message_ids": [later["id"]]})
+        self.assertEqual(len(peer.posts), 3)
+
+    async def exercise_limits(self, process, broker, peer, chats, message, invoke, root):
+        def draft(index, **fields):
+            return dict(channel_id="8100", send_id=str(UUID(int=index)), text=f"Update {index}.") | fields
+
+        limited = {"state": "refused", "reason": "rate_limited"}
+        anchor = message(500, "8100", "Please report progress.")
+        legacy = draft(1200, reply_to=anchor["id"])
+        uncertain = draft(1201)
+        refused = draft(1202)
+        sibling = draft(1203, channel_id="8101")
+        route_post = ("POST", "/channels/8100/messages")
+
+        async with process() as (ws, _), broker(wait_for_gate=False):
+            await peer.create(ws, anchor)
+            self.assertEqual((await asyncio.wait_for(chats.get(), 6))["message_id"], anchor["id"])
+
+            # Definitive Create Message failures release capacity, including a 429 that cannot be retried in time.
+            self.assertEqual((await invoke("post", **draft(1210, reply_to="54321")))["state"], "refused")
+            self.assertFalse(peer.posts)
+            peer.next_rate_limit = *route_post, "user", 60
+            self.assertEqual(await invoke("post", **draft(1211)), {"state": "refused", "reason": "unavailable"})
+            self.assertEqual(peer.requests.count(route_post), 2)
+            self.assertFalse(peer.posts)
+
+            # A short Discord 429 permits a retry. The successful dispatch consumes one slot.
+            peer.next_rate_limit = *route_post, "user", 0.01
+            first = await invoke("send", **legacy)
+            self.assertEqual(first["state"], "posted", first)
+            await self.posted_echo(chats, first["message_id"], anchor["id"])
+            self.assertEqual(peer.requests.count(route_post), 4)
+            replay = await invoke("post", **legacy, context_message_ids=[anchor["id"]])
+            self.assertEqual((replay["state"], replay["message_id"]), ("posted", first["message_id"]))
+            peer.lose_post_response = True
+            self.assertEqual(await invoke("post", **uncertain), {"state": "unknown"})
+            self.assertEqual(await invoke("post", **uncertain), {"state": "unknown"})
+            self.assertEqual(await invoke("post", **refused), limited)
+            self.assertEqual(await invoke("send", **draft(1212, reply_to=anchor["id"])), limited)
+            self.assertEqual(peer.requests.count(route_post), 5)
+            self.assertEqual(len(peer.posts), 2)
+            other = await invoke("post", **sibling)
+            self.assertEqual(other["state"], "posted", other)
+            await self.posted_echo(chats, other["message_id"], None)
+
+        async with process(), broker(wait_for_gate=False):
+            # Both confirmed and uncertain dispatches still count after restart.
+            self.assertEqual(await invoke("post", **draft(1213)), limited)
+            self.assertEqual(await invoke("post", **refused), limited)
+            self.assertEqual(await invoke("post", **uncertain), {"state": "unknown"})
+            self.assertEqual((await invoke("send", **legacy))["message_id"], first["message_id"])
+            self.assertEqual(peer.requests.count(route_post), 5)
+            with closing(sqlite3.connect(root / "state/journal.sqlite3", isolation_level=None)) as db:
+                # Advance only the first dispatch past the rolling minute, preserving the uncertain charge.
+                self.assertEqual(db.execute("UPDATE outbound_entries SET dispatch_at_us=? WHERE send_id=? "
+                                            "AND dispatch_at_us IS NOT NULL",
+                                            (time.time_ns() // 1000 - 61_000_000, legacy["send_id"])).rowcount, 1)
+            self.assertEqual(await invoke("post", **refused), limited)
+            again = await invoke("post", **draft(1214))
+            self.assertEqual(again["state"], "posted", again)
+            await self.posted_echo(chats, again["message_id"], None)
+            self.assertEqual(await invoke("post", **draft(1215)), limited)
+            self.assertEqual(peer.requests.count(route_post), 6)
+            self.assertEqual([post["channel_id"] for post in peer.posts], ["8100", "8100", "8101", "8100"])
 
     async def exercise_contextual(self, process, database, peer, broker, chats, epoch, invoke, vm_files, vm_reads):
         def nonce_of(send_id):
@@ -2068,7 +2059,6 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((own13["type"], own13["nonce"]), (0, nonce_of(restart_lost_id)))
                     self.assertNotIn("message_reference", own13)
                     self.assertNotIn("message_reference", peer.post_payloads[-1])
-                    self.assertEqual(db.execute("SELECT count(*) FROM proactive_offers").fetchone(), (0,))
                     self.assertTrue(chats.empty())
 
         # Restart and verify uncertain contextual recovery, set-normalized replay, and multi-source read lookup.

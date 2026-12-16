@@ -315,10 +315,6 @@ impl Intake<'_> {
                     return self.record_post(raw, &receipt);
                 }
             }
-            if self.config.proactive_enabled(&self.route.channel_id) {
-                self.journal
-                    .observe_withheld_create(self.route, Some(message_id), self.now)?;
-            }
             return Ok(());
         };
         if !update && body["event"] == "posted" {
@@ -425,14 +421,7 @@ pub async fn run(
                 .try_into()?,
         };
         let message_id = id(&raw["id"]);
-        let webhook = !raw["webhook_id"].is_null();
-        if dispatch.kind == "MESSAGE_CREATE"
-            && (webhook || message_id.is_none())
-            && config.proactive_enabled(&route.channel_id)
-        {
-            journal.observe_withheld_create(route, message_id, intake.now)?;
-        }
-        if webhook {
+        if !raw["webhook_id"].is_null() {
             if matches!(dispatch.kind.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
                 && let Some(message_id) = message_id
             {

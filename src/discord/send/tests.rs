@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::Config;
-use crate::config::DEFAULT_PROACTIVE_COOLDOWN_SECONDS as DEFAULT_COOLDOWN;
 use crate::intake::author_revision;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 mod context;
-mod proactive;
+mod post;
 
 const SEND: &str = "13202c52-10e4-41f3-97bd-04b986837334";
 const CONTENT: &str = "Hello <@42> @everyone!";
@@ -60,6 +59,7 @@ struct State {
     gates: VecDeque<Gate>,
     grants: usize,
     scans: usize,
+    message_reads: usize,
     posts: Vec<Value>,
     uploads: Vec<(String, Vec<u8>)>,
 }
@@ -84,20 +84,27 @@ impl Fixture {
     }
 
     async fn in_root(root: TempDir) -> Self {
+        Self::with_settings(root, "").await
+    }
+
+    async fn with_settings(root: TempDir, guild_settings: &str) -> Self {
         let config = root.path().join("config.toml");
         std::fs::write(
             &config,
-            r#"
+            format!(
+                r#"
             bot_token = "fixture-only-token"
             owner_user_id = "84"
             private_phrases = ["withheld"]
             muse_skills_dir = "skills"
             [guilds."80"]
-            proactive_channels = ["81"]
+            agent_bot_ids = {{"81" = ["83"]}}
+            {guild_settings}
             [guilds."80".channels]
             "81" = "502975d7-ae79-4320-b154-5af11414b781"
             "82" = "421f41dd-9c3c-46f7-a703-b689e052547c"
-        "#,
+        "#
+            ),
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,6 +124,7 @@ impl Fixture {
             gates: VecDeque::new(),
             grants: 0,
             scans: 0,
+            message_reads: 0,
             posts: vec![],
             uploads: vec![],
         }));
@@ -226,8 +234,12 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
                 state.grants += 1;
                 Some((200, json!({"permissions":state.grant.to_string()})))
             }
-            "/channels/81/messages/100" => Some((200, state.parent.clone())),
+            "/channels/81/messages/100" => {
+                state.message_reads += 1;
+                Some((200, state.parent.clone()))
+            }
             other if other.starts_with("/channels/81/messages/") => {
+                state.message_reads += 1;
                 let id = &other["/channels/81/messages/".len()..];
                 Some(match state.messages.get(id) {
                     Some(raw) => (200, raw.clone()),
@@ -235,9 +247,8 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
                 })
             }
             other
-                if other == "/channels/81/messages?limit=1"
-                    || (other.starts_with("/channels/81/messages?after=")
-                        && other.ends_with("&limit=51")) =>
+                if other.starts_with("/channels/81/messages?after=")
+                    && other.ends_with("&limit=51") =>
             {
                 state.scans += 1;
                 Some((200, state.later.clone()))
@@ -793,18 +804,13 @@ async fn gateway_delete_while_history_check_runs_prevents_dispatch() {
 
 #[tokio::test]
 async fn a_global_limit_from_create_message_blocks_the_next_authenticated_read() {
-    for command in ["discord.send", "discord.post_proactive"] {
+    for command in ["discord.send", "discord.post"] {
         let f = Fixture::new().await;
         let request = if command == "discord.send" {
             f.admit(now_seconds());
             args()
         } else {
-            assert!(
-                f.journal
-                    .offer_proactive(f.route(), SEND, None, DEFAULT_COOLDOWN, now_seconds())
-                    .unwrap()
-            );
-            json!({"channel_id":"81", "opportunity_id":SEND, "text":CONTENT})
+            json!({"channel_id":"81", "send_id":SEND, "text":CONTENT})
         };
         f.responses([Some((429, json!({"global":true,"retry_after":60})))]);
         let result = f

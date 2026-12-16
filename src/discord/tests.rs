@@ -618,6 +618,139 @@ async fn recovery_pages_fit_with_large_escaped_text_and_refilter_old_receipts() 
 }
 
 #[tokio::test]
+async fn queued_peer_is_rechecked_before_delivery_and_recovery() {
+    let mut raw = message("100", "peer handoff");
+    raw["timestamp"] = rusqlite::Connection::open_in_memory()
+        .unwrap()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .into();
+    raw["author"] = json!({"id":"85","bot":true,"username":"peer"});
+    let mut changed = raw.clone();
+    changed["author"]["bot"] = false.into();
+    let mut calls = Vec::new();
+    for row in [&raw, &raw, &changed, &changed] {
+        calls.extend(scopes());
+        calls.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+        calls.push(http("GET /channels/81/messages/100", 200, row.clone()));
+    }
+    let peer = Peer::new(calls).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    // Before restart, the peer was admitted. The current route no longer lists it.
+    let mut queued = project(&raw, route, None, "42", &peer.discord.config).unwrap();
+    queued["is_agent_trigger"] = true.into();
+    let now = now_seconds();
+    journal
+        .enqueue(
+            route,
+            &crate::intake::author_revision(&raw, None),
+            &queued,
+            now,
+        )
+        .unwrap();
+    let item = journal.peek(route, now).unwrap().unwrap();
+    for changed_identity in [false, true] {
+        let view = peer.discord.delivery_view(route, &item).await;
+        if changed_identity {
+            assert!(matches!(
+                view,
+                DeliveryView::Withhold {
+                    state: "unavailable",
+                    ..
+                }
+            ));
+        } else {
+            let DeliveryView::Ready { body, .. } = view else {
+                panic!("unlisted peer should still supply background context");
+            };
+            assert_eq!(body["author_is_bot"], true);
+            assert!(body.get("is_agent_trigger").is_none());
+        }
+        let recovery = peer
+            .discord
+            .invoke_with_journal(
+                Some(&journal),
+                "discord.read",
+                &json!({"channel_id":"81","reply_to":"100"}),
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(
+            recovery["trigger"],
+            json!({"state":"unavailable","message_id":"100"})
+        );
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_by_send_id_checks_route_permission_and_current_filter_without_posting() {
+    let mut calls = vec![];
+    for (id, bits) in [("81", 0), ("82", HISTORY), ("81", HISTORY)] {
+        calls.extend([app(), channel(id, "80", "test"), perms(id, bits)]);
+    }
+    let peer = Peer::new(calls).await;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let route = &peer.discord.config.routes["81"];
+    let send_id = "65d4f1f4-4a5c-45a6-bc87-4960aaeb3e4a";
+    let now = now_seconds();
+    assert!(
+        journal
+            .reserve_context_send(route, None, &[], send_id, "draft", now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        journal
+            .start_context_post(route, send_id, &[], None, now)
+            .unwrap()
+    );
+    let post = json!({"v":1,"event":"posted","guild_id":"80","channel_id":"81","message_id":"999",
+        "author_id":"42","author_is_bot":true,"is_owner_message":false,"type":0,"reply_to":null,
+        "timestamp":"2026-01-01T00:00:00Z","text":"private caption from previous config","attachments":[]});
+    journal
+        .record_post(route, "revision", &post, Some(send_id), now)
+        .unwrap();
+    let read = async |args: Value| {
+        peer.discord
+            .invoke_with_journal(
+                Some(&journal),
+                "discord.read",
+                &args,
+                Duration::from_secs(2),
+            )
+            .await
+    };
+    for invalid in [
+        json!({"channel_id":"81","send_id":"bad"}),
+        json!({"channel_id":"81","send_id":null}),
+        json!({"channel_id":"81","send_id":send_id,"reply_to":"100"}),
+        json!({"channel_id":"81","send_id":send_id,"limit":10}),
+        json!({"channel_id":"81","send_id":send_id,"cursor":"other"}),
+    ] {
+        assert_eq!(read(invalid).await, Failure::Invalid.response());
+    }
+    let args = json!({"channel_id":"81","send_id":send_id});
+    assert_eq!(read(args.clone()).await, Failure::Forbidden.response());
+    assert_eq!(
+        read(json!({"channel_id":"82","send_id":send_id})).await,
+        Failure::Unavailable.response()
+    );
+    let result = read(args).await;
+    assert_eq!(
+        result,
+        json!({"state":"posted","send_id":send_id,"channel_id":"81",
+        "message_id":"999","reply_to":null,"context_state":"filtered"})
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
 async fn invalid_input_and_unavailable_recovery_make_no_requests() {
     let peer = Peer::new(vec![]).await;
     for s in ["x", "..", "🏃🍎", "a/b:1", "yes:0", "name:1?x"] {

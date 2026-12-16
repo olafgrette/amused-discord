@@ -146,12 +146,12 @@ fn a_reply_with_context_keeps_its_parent_separate_from_authorization() {
     let (_dir, j, r) = setup();
     admit(&j, &r);
     assert_eq!(
-        j.reserve_context_send(&r, Some("31"), &CONTEXT, FIRST, "reply", NOW)
+        j.reserve_context_send(&r, Some("32"), &CONTEXT, FIRST, "reply", NOW)
             .unwrap(),
         None
     );
     // The visible parent and the cited set are both part of the reservation.
-    for (parent, context) in [(None, &CONTEXT[..]), (Some("31"), &CONTEXT[1..])] {
+    for (parent, context) in [(None, &CONTEXT[..]), (Some("32"), &CONTEXT[1..])] {
         assert_eq!(
             j.reserve_context_send(&r, parent, context, FIRST, "reply", NOW)
                 .unwrap()
@@ -163,12 +163,12 @@ fn a_reply_with_context_keeps_its_parent_separate_from_authorization() {
     assert!(start_room(&j, &r, FIRST, None));
     let mut post = room_post(&r, "50");
     post["type"] = 19.into();
-    post["reply_to"] = "31".into();
+    post["reply_to"] = "32".into();
     assert_eq!(
         j.record_post(&r, "own", &post, Some(FIRST), NOW).unwrap()["reply_to"],
-        "31"
+        "32"
     );
-    for source in CONTEXT {
+    for source in ["30", "31", "32"] {
         assert_eq!(
             sent(&j.entries(&r, source, 0, 50).unwrap()),
             [(FIRST, "50")]
@@ -222,8 +222,7 @@ fn start_requires_exactly_the_reserved_normalized_context() {
     for (parent, context) in [
         (None, &["31", "30"][..]),
         (None, &["30", "30"][..]),
-        (None, &[][..]),
-        (Some("32"), &CONTEXT[..]),
+        (Some("032"), &CONTEXT[..]),
         (None, &["030"][..]),
     ] {
         assert!(
@@ -246,7 +245,7 @@ fn start_requires_exactly_the_reserved_normalized_context() {
 }
 
 #[test]
-fn send_ids_are_unique_across_routes_kinds_and_proactive_offers() {
+fn send_ids_are_unique_across_routes_and_citation_sets() {
     let (_dir, j, r) = setup();
     admit(&j, &r);
     reserve_room(&j, &r, FIRST);
@@ -260,26 +259,19 @@ fn send_ids_are_unique_across_routes_kinds_and_proactive_offers() {
             .unwrap()["reason"],
         "invalid"
     );
-    // A room post and a proactive post share a NULL parent but not a kind.
     assert_eq!(
-        j.reserve_proactive(&r, FIRST, "room", NOW).unwrap(),
-        ProactiveReservation::Outcome(json!({"state":"refused","reason":"invalid"}))
-    );
-    let quiet = NOW + 2 * 24 * 60 * 60;
-    assert!(j.offer_proactive(&other, THIRD, None, 0, quiet).unwrap());
-    assert_eq!(
-        j.reserve_context_send(&other, None, &["30"], THIRD, "room", quiet)
+        j.reserve_context_send(&r, None, &[], FIRST, "room", NOW)
             .unwrap()
             .unwrap()["reason"],
         "invalid"
     );
-    assert!(matches!(
-        j.reserve_proactive(&other, THIRD, "hello", quiet).unwrap(),
-        ProactiveReservation::Claimed { .. }
-    ));
-    // A proactive attempt has no context. It cannot start as an ordinary send.
+    assert_eq!(
+        j.reserve_context_send(&other, None, &[], THIRD, "hello", NOW)
+            .unwrap(),
+        None
+    );
     assert!(
-        j.start_context_post(&other, THIRD, &[("30", "rev30".into())], None, quiet)
+        j.start_context_post(&other, THIRD, &[("30", "rev30".into())], None, NOW)
             .unwrap_err()
             .to_string()
             .contains("context mismatch")
@@ -403,7 +395,7 @@ fn migration_binds_old_attempts_to_their_reply_parent() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -498,17 +490,14 @@ fn a_projected_withheld_receipt_cannot_confirm_a_standalone_attempt() {
 }
 
 #[test]
-fn a_filtered_echo_with_a_file_cannot_confirm_a_proactive_post() {
+fn a_filtered_echo_with_a_file_cannot_confirm_an_uncited_text_post() {
     let (_dir, j, r) = setup();
-    assert!(j.offer_proactive(&r, THIRD, None, 0, NOW).unwrap());
-    assert!(matches!(
-        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
-        ProactiveReservation::Claimed { .. }
-    ));
-    assert!(matches!(
-        j.dispatch_proactive_post(&r, THIRD, 0, || NOW).unwrap(),
-        proactive::ProactiveDispatch::Ready { .. }
-    ));
+    assert_eq!(
+        j.reserve_context_send(&r, None, &[], THIRD, "hello", NOW)
+            .unwrap(),
+        None
+    );
+    assert!(j.start_context_post(&r, THIRD, &[], None, NOW).unwrap());
     let filtered = j
         .record_post_with_files(
             &r,
@@ -521,14 +510,16 @@ fn a_filtered_echo_with_a_file_cannot_confirm_a_proactive_post() {
         .unwrap();
     assert!(filtered.get("attachments").is_none() && filtered.get("text").is_none());
     assert_eq!(
-        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
-        ProactiveReservation::Outcome(json!({"state":"pending"}))
+        j.reserve_context_send(&r, None, &[], THIRD, "hello", NOW)
+            .unwrap(),
+        Some(json!({"state":"pending"}))
     );
     j.record_post_with_files(&r, "own", &filtered_echo(&r, "51"), Some(THIRD), None, NOW)
         .unwrap();
     assert_eq!(
-        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
-        ProactiveReservation::Outcome(json!({"state":"posted", "channel_id":"20",
+        j.reserve_context_send(&r, None, &[], THIRD, "hello", NOW)
+            .unwrap(),
+        Some(json!({"state":"posted", "channel_id":"20",
             "message_id":"51", "reply_to":null, "context_state":"filtered"}))
     );
 }
@@ -742,5 +733,563 @@ fn a_null_raw_upload_list_confirms_nothing() {
                 .unwrap()["state"],
             "unknown"
         );
+    }
+}
+
+#[test]
+fn uncited_reads_require_a_scoped_attempt_and_return_its_current_receipt() {
+    let (_dir, j, r) = setup();
+    let image = upload();
+    j.reserve_context_send(&r, Some("90"), &[], FIRST, "image", NOW)
+        .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, FIRST).unwrap(),
+        Some(json!({"state":"pending", "send_id":FIRST}))
+    );
+    assert_eq!(j.entries(&r, "90", 0, 10).unwrap()[0].1["state"], "pending");
+    assert_eq!(
+        j.dispatch_post(&r, FIRST, &[], Some(&image), 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    let mut own = reply_echo(&r, "51", "90", false);
+    own["attachments"] = raw_files(1);
+    j.record_post_with_files(&r, "passive", &own, None, Some(&raw_files(1)), NOW)
+        .unwrap();
+    j.finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+        .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, FIRST).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    own["message_id"] = "52".into();
+    for nonce in [Some(FIRST), None, Some(FIRST)] {
+        j.record_post_with_files(&r, "own", &own, nonce, Some(&raw_files(1)), NOW)
+            .unwrap();
+    }
+    let receipt = j.post_by_send_id(&r, FIRST).unwrap().unwrap();
+    assert_eq!(receipt["message_id"], "52");
+    assert_eq!(receipt["send_id"], FIRST);
+    assert_eq!(receipt["attachment_sha256"], "07".repeat(32));
+    assert_eq!(j.entries(&r, "90", 0, 10).unwrap()[1].1, receipt);
+    assert!(j.post_by_send_id(&r, SECOND).unwrap().is_none());
+    for other in [
+        Route {
+            session_id: Uuid::from_u128(8),
+            ..r.clone()
+        },
+        Route {
+            guild_id: "11".into(),
+            ..r.clone()
+        },
+        Route {
+            channel_id: "21".into(),
+            ..r.clone()
+        },
+    ] {
+        assert!(j.post_by_send_id(&other, FIRST).unwrap().is_none());
+    }
+    let gone = json!({"v":1, "event":"delete","guild_id":r.guild_id,"channel_id":r.channel_id,"message_id":"52"});
+    j.record_change(&r, "gone", &gone, NOW).unwrap();
+    let read = j.post_by_send_id(&r, FIRST).unwrap().unwrap();
+    assert_eq!(read["state"], "deleted");
+    assert!(read.get("text").is_none());
+    assert_eq!(j.entries(&r, "90", 0, 10).unwrap()[1].1, read);
+}
+
+#[test]
+fn uncited_receipts_require_a_known_parent_even_for_a_standalone_post() {
+    let (_dir, j, r) = setup();
+    j.reserve_context_send(&r, None, &[], FIRST, "room", NOW)
+        .unwrap();
+    assert!(j.start_context_post(&r, FIRST, &[], None, NOW).unwrap());
+    let mut echo = room_post(&r, "51");
+    echo.as_object_mut().unwrap().remove("reply_to");
+    j.record_post(&r, "unspecified parent", &echo, Some(FIRST), NOW)
+        .unwrap();
+    let mut pin = room_post(&r, "52");
+    pin["type"] = 6.into();
+    j.record_post(&r, "pin", &pin, Some(FIRST), NOW).unwrap();
+    j.record_post(
+        &r,
+        "wrong parent",
+        &reply_echo(&r, "53", "90", false),
+        Some(FIRST),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, FIRST).unwrap().unwrap()["state"],
+        "pending"
+    );
+}
+
+#[test]
+fn dispatch_uses_the_clock_after_acquiring_the_journal() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    j.reserve_send(&r, "30", FIRST, "reply", NOW).unwrap();
+    let source = [("30", "rev30".into())];
+    let clock = std::cell::Cell::new(micros(NOW + LIFETIME - 1));
+    let result = j
+        .dispatch_post(&r, FIRST, &source, None, 1, || {
+            clock.replace(micros(NOW + LIFETIME))
+        })
+        .unwrap();
+    assert_eq!(result, PostDispatch::Changed);
+
+    for id in [SECOND, THIRD] {
+        j.reserve_context_send(&r, None, &[], id, "room", NOW + LIFETIME)
+            .unwrap();
+    }
+    let start = NOW + LIFETIME;
+    assert_eq!(
+        j.dispatch_post(&r, SECOND, &[], None, 1, || micros(start))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    j.finish_send(&r, SECOND, &json!({"state":"unknown"}), start)
+        .unwrap();
+    clock.set(micros(start + POST_WINDOW) - 1);
+    assert_eq!(
+        j.dispatch_post(&r, THIRD, &[], None, 1, || clock
+            .replace(micros(start + POST_WINDOW)))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+}
+
+#[test]
+fn a_failed_settlement_commit_is_retried_without_restarting_or_reissuing_the_post() {
+    let (dir, j, r) = setup();
+    j.db()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    for id in [FIRST, SECOND, THIRD] {
+        j.reserve_context_send(&r, None, &[], id, "room", NOW)
+            .unwrap();
+        assert_eq!(
+            j.dispatch_post(&r, id, &[], None, 3, || micros(NOW))
+                .unwrap(),
+            PostDispatch::Ready(None)
+        );
+    }
+    j.record_post(&r, "confirmed", &room_post(&r, "90"), Some(THIRD), NOW)
+        .unwrap();
+    let reader = Connection::open(dir.path().join("state").join(DATABASE)).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM outbound_entries")
+        .unwrap();
+    let unknown = json!({"state":"unknown"});
+    let denied = json!({"state":"refused","reason":"forbidden"});
+    let dispatched = micros(NOW) + 80_000;
+    for (id, outcome) in [(FIRST, &unknown), (SECOND, &denied), (THIRD, &unknown)] {
+        assert!(
+            j.finish_attempt(&r, id, outcome, NOW + 1, dispatched)
+                .is_err()
+        );
+    }
+    assert!(j.post_by_send_id(&r, FIRST).is_err());
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, FIRST).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    assert_eq!(
+        j.post_by_send_id(&r, SECOND).unwrap().unwrap()["reason"],
+        "forbidden"
+    );
+    assert_eq!(
+        j.post_by_send_id(&r, THIRD).unwrap().unwrap()["message_id"],
+        "90"
+    );
+    assert_eq!(
+        j.reserve_context_send(&r, None, &[], FIRST, "room", NOW + 2)
+            .unwrap(),
+        Some(unknown)
+    );
+    let fresh = Uuid::from_u128(99).to_string();
+    j.reserve_context_send(&r, None, &[], &fresh, "next", NOW + 60)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, &fresh, &[], None, 1, || dispatched + micros(60))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+}
+
+#[test]
+fn dispatch_window_begins_after_commit_and_unsettled_slots_survive_a_crash() {
+    let (dir, j, r) = setup();
+    for id in [FIRST, SECOND, THIRD] {
+        j.reserve_context_send(&r, None, &[], id, "post", NOW)
+            .unwrap();
+    }
+    let check = micros(NOW);
+    let dispatched = check + micros(3);
+    assert_eq!(
+        j.dispatch_post(&r, FIRST, &[], None, 1, || check).unwrap(),
+        PostDispatch::Ready(None)
+    );
+    // The durable reservation must never expire while the writer is in flight.
+    j.maintain(NOW + 61).unwrap();
+    j.finish_attempt(&r, FIRST, &json!({"state":"unknown"}), NOW + 61, dispatched)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, SECOND, &[], None, 1, || micros(NOW + 61))
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    assert_eq!(
+        j.dispatch_post(&r, THIRD, &[], None, 1, || dispatched + micros(POST_WINDOW))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    drop(j);
+
+    let before = crate::now_micros();
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    let charge = |j: &Journal| {
+        j.db()
+            .unwrap()
+            .query_row(
+                "SELECT dispatch_at_us FROM outbound_entries WHERE send_id=?1",
+                [THIRD],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+    };
+    let recovered = charge(&j).unwrap();
+    assert!((before..=crate::now_micros()).contains(&recovered));
+    assert_eq!(
+        j.post_by_send_id(&r, THIRD).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(charge(&j), Some(recovered));
+    j.maintain(recovered / MICROS_PER_SECOND + POST_WINDOW + 1)
+        .unwrap();
+    assert_eq!(charge(&j), None);
+}
+
+#[test]
+fn fractional_window_and_cap_refusal_survive_restart_without_caller_settlement() {
+    let (dir, j, r) = setup();
+    let start = micros(NOW) + 800_000;
+    for id in [FIRST, SECOND] {
+        j.reserve_context_send(&r, None, &[], id, "room", NOW)
+            .unwrap();
+    }
+    assert_eq!(
+        j.dispatch_post(&r, FIRST, &[], None, 1, || start).unwrap(),
+        PostDispatch::Ready(None)
+    );
+    j.finish_attempt(&r, FIRST, &json!({"state":"unknown"}), NOW + 1, start)
+        .unwrap();
+    j.maintain(NOW + 60).unwrap();
+    let end = start + micros(POST_WINDOW);
+    assert_eq!(
+        j.dispatch_post(&r, SECOND, &[], None, 1, || end - 1)
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, SECOND).unwrap().unwrap()["reason"],
+        "rate_limited"
+    );
+    assert_eq!(
+        j.reserve_context_send(&r, None, &[], SECOND, "room", NOW + 60)
+            .unwrap(),
+        Some(json!({"state":"refused","reason":"rate_limited"}))
+    );
+    j.reserve_context_send(&r, None, &[], THIRD, "room", NOW + 60)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, THIRD, &[], None, 1, || end).unwrap(),
+        PostDispatch::Ready(None)
+    );
+}
+
+#[test]
+fn the_sliding_limit_is_shared_by_route_bindings_and_both_send_forms() {
+    let (dir, j, r) = setup();
+    admit(&j, &r);
+    let remap = Route {
+        session_id: Uuid::from_u128(2),
+        ..r.clone()
+    };
+    j.reserve_send(&r, "30", FIRST, "reply", NOW).unwrap();
+    let source = [("30", "rev30".into())];
+    assert_eq!(
+        j.dispatch_post(&r, FIRST, &source, None, 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::Ready(Some(NOW + LIFETIME))
+    );
+    j.record_post(
+        &r,
+        "first",
+        &reply_echo(&r, "51", "30", false),
+        Some(FIRST),
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        j.finish_attempt(&r, FIRST, &json!({"state":"unknown"}), NOW + 1, micros(NOW))
+            .unwrap()["state"],
+        "posted"
+    );
+    for id in [SECOND, THIRD] {
+        j.reserve_context_send(&remap, None, &[], id, "standalone", NOW + 30)
+            .unwrap();
+    }
+    assert_eq!(
+        j.dispatch_post(&remap, SECOND, &[], None, 2, || micros(NOW + 30))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    assert_eq!(
+        j.dispatch_post(&remap, THIRD, &[], None, 2, || micros(NOW + 31))
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    j.finish_send(&remap, SECOND, &json!({"state":"unknown"}), NOW + 30)
+        .unwrap();
+    let refusal = json!({"state":"refused", "reason":"rate_limited"});
+    assert_eq!(
+        j.finish_send(&remap, THIRD, &refusal, NOW + 31).unwrap(),
+        refusal
+    );
+    // Independent guilds and independent channels keep their own windows.
+    for (n, other) in [
+        Route {
+            guild_id: "11".into(),
+            ..r.clone()
+        },
+        Route {
+            channel_id: "21".into(),
+            ..r.clone()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::from_u128(20 + n as u128).to_string();
+        j.reserve_context_send(&other, None, &[], &id, "foreign", NOW + 32)
+            .unwrap();
+        assert_eq!(
+            j.dispatch_post(&other, &id, &[], None, 1, || micros(NOW + 32))
+                .unwrap(),
+            PostDispatch::Ready(None)
+        );
+        j.finish_send(&other, &id, &json!({"state":"unknown"}), NOW + 32)
+            .unwrap();
+    }
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(
+        j.post_by_send_id(&remap, SECOND).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    assert_eq!(
+        j.reserve_context_send(&remap, None, &[], THIRD, "standalone", NOW + 59)
+            .unwrap(),
+        Some(refusal.clone())
+    );
+    let next = Uuid::from_u128(4).to_string();
+    j.reserve_context_send(&remap, None, &[], &next, "standalone", NOW + 59)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&remap, &next, &[], None, 2, || micros(NOW + 59))
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    let next = Uuid::from_u128(5).to_string();
+    j.reserve_context_send(&remap, None, &[], &next, "standalone", NOW + 60)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&remap, &next, &[], None, 2, || micros(NOW + 60))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    assert_eq!(
+        j.dispatch_post(&remap, THIRD, &[], None, 2, || micros(NOW + 60))
+            .unwrap(),
+        PostDispatch::Changed
+    );
+    assert_eq!(
+        j.reserve_context_send(&remap, None, &[], THIRD, "standalone", NOW + 60)
+            .unwrap(),
+        Some(refusal)
+    );
+    j.finish_send(&remap, &next, &json!({"state":"unknown"}), NOW + 60)
+        .unwrap();
+    j.maintain(NOW + 120).unwrap();
+    let charges: u32 = j
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM outbound_entries WHERE dispatch_at_us IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(charges, 0);
+}
+
+#[test]
+fn concurrent_dispatch_releases_only_the_request_known_to_be_unsent() {
+    let (dir, j, r) = setup();
+    let ids: Vec<_> = (1..=8).map(|n| Uuid::from_u128(n).to_string()).collect();
+    for id in &ids {
+        j.reserve_context_send(&r, None, &[], id, "room", NOW)
+            .unwrap();
+    }
+    let barrier = std::sync::Barrier::new(ids.len());
+    let results = std::thread::scope(|threads| {
+        let workers: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                threads.spawn(|| {
+                    barrier.wait();
+                    j.dispatch_post(&r, id, &[], None, 2, || micros(NOW))
+                        .unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|join| join.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut winning = ids
+        .iter()
+        .zip(&results)
+        .filter(|(_, state)| **state == PostDispatch::Ready(None))
+        .map(|(id, _)| id);
+    let first = winning.next().unwrap();
+    let second = winning.next().unwrap();
+    assert!(winning.next().is_none());
+    let waiting = ids
+        .iter()
+        .zip(&results)
+        .find(|(_, state)| **state == PostDispatch::RateLimited)
+        .unwrap()
+        .0;
+    assert_eq!(
+        j.dispatch_post(&r, first, &[], None, 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::Changed
+    );
+    assert!(j.post_rejected(&r, first, NOW).unwrap());
+    assert!(!j.post_rejected(&r, first, NOW).unwrap());
+    assert_eq!(
+        j.dispatch_post(&r, waiting, &[], None, 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::Changed
+    );
+    let new_id = Uuid::from_u128(10).to_string();
+    j.reserve_context_send(&r, None, &[], &new_id, "room", NOW)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, &new_id, &[], None, 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    assert_eq!(
+        j.dispatch_post(&r, first, &[], None, 2, || micros(NOW))
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    // A cancellation before the request, or a definitive refusal, releases its charge.
+    j.finish_send(
+        &r,
+        &new_id,
+        &json!({"state":"refused","reason":"interrupted_before_post"}),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, first).unwrap().unwrap()["reason"],
+        "rate_limited"
+    );
+    let first = &Uuid::from_u128(11).to_string();
+    j.reserve_context_send(&r, None, &[], first, "room", NOW + 1)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, first, &[], None, 2, || micros(NOW + 1))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+    assert!(j.post_rejected(&r, first, NOW + 1).unwrap());
+    // Restart during backoff. The definite 429 left no charge; the uncertain send kept one.
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    assert_eq!(
+        j.post_by_send_id(&r, first).unwrap().unwrap()["reason"],
+        "interrupted_before_post"
+    );
+    assert_eq!(
+        j.post_by_send_id(&r, second).unwrap().unwrap()["state"],
+        "unknown"
+    );
+    let next = Uuid::from_u128(9).to_string();
+    j.reserve_context_send(&r, None, &[], &next, "room", NOW + 2)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, &next, &[], None, 1, || micros(NOW + 2))
+            .unwrap(),
+        PostDispatch::RateLimited
+    );
+    let next = Uuid::from_u128(12).to_string();
+    j.reserve_context_send(&r, None, &[], &next, "room", NOW + 2)
+        .unwrap();
+    assert_eq!(
+        j.dispatch_post(&r, &next, &[], None, 2, || micros(NOW + 2))
+            .unwrap(),
+        PostDispatch::Ready(None)
+    );
+}
+
+#[test]
+fn late_standalone_receipts_resolve_unknowns_only_on_the_original_destination() {
+    for nonce_first in [true, false] {
+        let (_dir, j, r) = setup();
+        j.reserve_context_send(&r, None, &[], FIRST, "room", NOW)
+            .unwrap();
+        assert!(j.start_context_post(&r, FIRST, &[], None, NOW).unwrap());
+        j.finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+            .unwrap();
+        let later = NOW + RETENTION + 1;
+        j.maintain(later).unwrap();
+        let remap = Route {
+            session_id: Uuid::from_u128(8),
+            ..r.clone()
+        };
+        let echo = room_post(&r, "90");
+        for nonce in if nonce_first {
+            [Some(FIRST), None]
+        } else {
+            [None, Some(FIRST)]
+        } {
+            let observed = if nonce.is_some() { &remap } else { &r };
+            j.record_post(observed, "own", &echo, nonce, later).unwrap();
+            if nonce.is_none() && !nonce_first {
+                assert_eq!(
+                    j.post_by_send_id(&r, FIRST).unwrap().unwrap()["state"],
+                    "unknown"
+                );
+            }
+        }
+        assert_eq!(
+            j.post_by_send_id(&r, FIRST).unwrap().unwrap()["message_id"],
+            "90"
+        );
+        assert!(j.post_by_send_id(&remap, FIRST).unwrap().is_none());
+        assert!(j.post_author(&remap, "90").unwrap().is_none());
+        assert!(j.peek(&remap, later).unwrap().is_none());
     }
 }

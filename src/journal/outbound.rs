@@ -3,12 +3,12 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
-// Additive migration. Only a live enqueue may insert a reply_targets row.
+// Only a live enqueue may insert a reply_targets row.
 // Previously settled envelopes lack enough information to establish admission.
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 6, "unknown Discord journal schema");
+    ensure!(version <= 7, "unknown Discord journal schema");
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS reply_targets (
             envelope_id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE,
@@ -60,8 +60,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
              CHECK (attachment_sha256 IS NULL OR length(attachment_sha256)=32);",
         )?;
     }
-    // Authorization context is separate from the visible Discord parent. A
-    // NULL parent with context is an ordinary room post, not a proactive one.
+    // Citations and the visible Discord parent are stored independently.
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS outbound_context (
             position INTEGER NOT NULL REFERENCES outbound_entries(position) ON DELETE CASCADE,
@@ -84,10 +83,52 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     if !tx.column_exists(None, "outbound_entries", "attachment_meta")? {
         tx.execute_batch("ALTER TABLE outbound_entries ADD COLUMN attachment_meta TEXT;")?;
     }
-    proactive::initialize(&tx)?;
+    if !tx.column_exists(None, "reply_targets", "is_bot")? {
+        tx.execute_batch(
+            "ALTER TABLE reply_targets ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !tx.column_exists(None, "outbound_entries", "legacy_standalone_echo")? {
+        // Before schema 7 every parentless, uncited attempt was proactive.
+        // Preserve its receipt audience, including when the grant aged out.
+        tx.execute_batch(
+            "ALTER TABLE outbound_entries ADD COLUMN legacy_standalone_echo INTEGER;
+             UPDATE outbound_entries SET legacy_standalone_echo=0
+             WHERE send_id IS NOT NULL AND parent IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM outbound_context c WHERE c.position=outbound_entries.position);",
+        )?;
+        if tx.table_exists(None, "proactive_offers")? {
+            tx.execute_batch(
+                "UPDATE outbound_entries SET legacy_standalone_echo=1
+                 WHERE legacy_standalone_echo=0 AND send_id IN (
+                     SELECT id FROM proactive_offers WHERE state='spent');",
+            )?;
+        }
+    }
+    if !tx.column_exists(None, "outbound_entries", "dispatch_at_us")? {
+        tx.execute_batch("ALTER TABLE outbound_entries ADD COLUMN dispatch_at_us INTEGER;")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS dispatch_expiry ON outbound_entries(dispatch_at_us)
+             WHERE dispatch_at_us IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS channel_dispatch ON outbound_entries(guild_id,channel_id,dispatch_at_us)
+             WHERE dispatch_at_us IS NOT NULL;"
+    )?;
+    // A crash can lose the exact instant that HTTP dispatch began. Hold
+    // these uncertain slots for one full window from this recovery only.
+    tx.execute(
+        "UPDATE outbound_entries SET dispatch_at_us=?1 WHERE dispatch_at_us=?2",
+        params![crate::now_micros(), IN_FLIGHT],
+    )?;
     scratchpad::initialize(&tx)?;
-    if version < 6 {
-        tx.pragma_update(None, "user_version", 6)?;
+    if version < 7 {
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS proactive_schedules;
+             DROP TABLE IF EXISTS proactive_activity;
+             DROP TABLE IF EXISTS proactive_channel_charges;
+             DROP TABLE IF EXISTS proactive_offers;",
+        )?;
+        tx.pragma_update(None, "user_version", 7)?;
     }
     tx.commit()?;
     Ok(())
@@ -189,16 +230,31 @@ fn legacy_upload(file: &Value) -> bool {
         && (file["content_type"].is_null() || file["content_type"] == mime)
 }
 
-pub(super) fn prune(tx: &Transaction<'_>, cutoff: i64) -> Result<()> {
+const POST_WINDOW: i64 = 60;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+// A reserved slot must survive a slow COMMIT and any pending HTTP response.
+// Settlement replaces this marker with the actual request start time.
+const IN_FLIGHT: i64 = i64::MAX;
+
+fn micros(seconds: i64) -> i64 {
+    seconds.saturating_mul(MICROS_PER_SECOND)
+}
+
+pub(super) fn prune(tx: &Transaction<'_>, now: i64) -> Result<()> {
     tx.execute(
         "DELETE FROM outbound_entries WHERE settled_at <= ?1",
-        [cutoff],
+        [now.saturating_sub(RETENTION)],
+    )?;
+    tx.execute(
+        "UPDATE outbound_entries SET dispatch_at_us=NULL WHERE dispatch_at_us<=?1",
+        [micros(now.saturating_sub(POST_WINDOW))],
     )?;
     Ok(())
 }
 
 pub(super) struct Target {
     pub(super) id: i64,
+    expires_at: i64,
     revision: [u8; 32],
     pub(super) state: &'static str,
 }
@@ -213,7 +269,7 @@ pub(super) fn target(
     // later accepted observation of this Discord ID can invalidate that create.
     let row = tx
         .query_row(
-            "SELECT e.id, e.revision_hash,
+            "SELECT e.id, e.revision_hash, e.expires_at,
             CASE WHEN n.session_id <> e.session_id THEN 'stale'
                  WHEN n.event = 'delete' OR EXISTS (SELECT 1 FROM unseen_deletes u
                     WHERE u.guild_id=e.guild_id AND u.channel_id=e.channel_id
@@ -235,11 +291,12 @@ pub(super) fn target(
                 message,
                 now
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)),
         )
         .optional()?;
-    Ok(row.map(|(id, revision, state)| Target {
+    Ok(row.map(|(id, revision, expires_at, state)| Target {
         id,
+        expires_at,
         revision,
         state: match state.as_str() {
             "active" => "active",
@@ -337,13 +394,17 @@ fn send_result(tx: &Transaction<'_>, route: &Route, send_id: &str) -> Result<Val
 
 pub(crate) const MAX_CONTEXT: usize = 50;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PostDispatch {
+    Ready(Option<i64>),
+    Changed,
+    RateLimited,
+}
+
 // Callers normalize by numeric Discord ID. Valid IDs have no leading zeros,
 // so strictly increasing numbers also make the list a set.
 fn check_context(context: &[&str]) -> Result<()> {
-    ensure!(
-        !context.is_empty() && context.len() <= MAX_CONTEXT,
-        "invalid send context size"
-    );
+    ensure!(context.len() <= MAX_CONTEXT, "invalid send context size");
     let mut previous = 0;
     for id in context {
         ensure!(valid_id(id), "invalid send context ID");
@@ -364,9 +425,8 @@ fn reserved_context(db: &Connection, position: i64) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-// A NULL parent with no context identifies a proactive attempt. All kinds share
-// one UUID namespace and recover the same current receipt on an identical replay.
-pub(super) fn prior_send(
+// All attempts share one UUID namespace.
+fn prior_send(
     tx: &Transaction<'_>,
     route: &Route,
     parent: Option<&str>,
@@ -398,7 +458,64 @@ pub(super) fn prior_send(
     }
 }
 
+// Only the filtered outcome and route identity can outlive the caller.
+// Retrying this update cannot reissue a request or overwrite a receipt.
+pub(super) struct Settlement {
+    route: Route,
+    send_id: String,
+    state: &'static str,
+    result: String,
+    settled_at: Option<i64>,
+    dispatched_us: i64,
+}
+
+impl Settlement {
+    pub(super) fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        let route = &self.route;
+        tx.execute(
+                "UPDATE outbound_entries SET state=?5,result=?6,settled_at=?7,
+                 dispatch_at_us=CASE WHEN ?5='refused' THEN NULL ELSE dispatch_at_us END
+                 WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND send_id=?4 AND state='pending'",
+                params![route.guild_id, route.channel_id, route.session_id.to_string(), self.send_id, self.state,
+                    self.result, self.settled_at],
+            )?;
+        // A REST or Gateway receipt may already have settled the post.
+        // A refusal or a definite 429 has already released the slot.
+        tx.execute(
+            "UPDATE outbound_entries SET dispatch_at_us=?5
+                 WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND send_id=?4
+                 AND dispatch_at_us=?6 AND state IN ('posted','unknown')",
+            params![
+                route.guild_id,
+                route.channel_id,
+                route.session_id.to_string(),
+                self.send_id,
+                self.dispatched_us,
+                IN_FLIGHT
+            ],
+        )?;
+        Ok(())
+    }
+}
+
 impl Journal {
+    pub(crate) fn target_is_bot(&self, route: &Route, message: &str) -> Result<Option<bool>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT t.is_bot FROM reply_targets t JOIN envelopes e ON t.envelope_id=e.id
+             WHERE e.guild_id=?1 AND e.channel_id=?2 AND e.session_id=?3 AND e.message_id=?4",
+                params![
+                    route.guild_id,
+                    route.channel_id,
+                    route.session_id.to_string(),
+                    message
+                ],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn target_state(&self, route: &Route, parent: &str, now: i64) -> Result<&'static str> {
         self.transaction(now, |tx| {
             Ok(target(tx, route, parent, now)?.map_or("unavailable", |t| t.state))
@@ -443,8 +560,7 @@ impl Journal {
         self.reserve_context_send(route, Some(parent), &[parent], send_id, digest, now)
     }
 
-    /// Reserve an ordinary send that cites the normalized human `context`.
-    /// `reply_to` is the visible Discord parent, if any, and must be cited.
+    /// Reserve a post with optional citations and an independent visible parent.
     pub fn reserve_context_send(
         &self,
         route: &Route,
@@ -456,18 +572,11 @@ impl Journal {
     ) -> Result<Option<Value>> {
         checked_id(send_id)?;
         check_context(context)?;
-        ensure!(
-            reply_to.is_none_or(|parent| context.contains(&parent)),
-            "send parent outside its context"
-        );
+        ensure!(reply_to.is_none_or(valid_id), "invalid send parent");
         let digest = Sha256::digest(digest.as_bytes());
         self.transaction(now, |tx| {
             if let Some(prior) = prior_send(tx, route, reply_to, send_id, &digest, context)? {
                 return Ok(Some(prior));
-            }
-            if tx.query_row("SELECT EXISTS(SELECT 1 FROM proactive_offers WHERE id=?1)",
-                [send_id], |r| r.get::<_, bool>(0))? {
-                return Ok(Some(json!({"state":"refused","reason":"invalid"})));
             }
             tx.execute(
                 "INSERT INTO outbound_entries (guild_id,channel_id,session_id,parent,send_id,digest,state,result)
@@ -492,15 +601,19 @@ impl Journal {
         attachment_sha256: Option<&[u8; 32]>,
         now: i64,
     ) -> Result<bool> {
-        self.start(
-            route,
-            Some(parent),
-            send_id,
-            &[(parent, revision.to_owned())],
-            attachment_sha256,
-            None,
-            now,
-        )
+        Ok(matches!(
+            self.start(
+                route,
+                Some(parent),
+                send_id,
+                &[(parent, revision.to_owned())],
+                attachment_sha256,
+                None,
+                u32::MAX,
+                || micros(now),
+            )?,
+            PostDispatch::Ready(_)
+        ))
     }
 
     /// Mark the POST as started only if every cited source is still the
@@ -514,6 +627,21 @@ impl Journal {
         upload: Option<&StagedUpload>,
         now: i64,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.dispatch_post(route, send_id, revisions, upload, u32::MAX, || micros(now))?,
+            PostDispatch::Ready(_)
+        ))
+    }
+
+    pub(crate) fn dispatch_post(
+        &self,
+        route: &Route,
+        send_id: &str,
+        revisions: &[(&str, String)],
+        upload: Option<&StagedUpload>,
+        limit: u32,
+        clock_us: impl Fn() -> i64,
+    ) -> Result<PostDispatch> {
         self.start(
             route,
             None,
@@ -521,7 +649,8 @@ impl Journal {
             revisions,
             upload.map(|u| &u.sha256),
             upload.map(|u| &u.file),
-            now,
+            limit,
+            clock_us,
         )
     }
 
@@ -534,45 +663,67 @@ impl Journal {
         revisions: &[(&str, String)],
         sha256: Option<&[u8; 32]>,
         file: Option<&ExpectedFile>,
-        now: i64,
-    ) -> Result<bool> {
+        limit: u32,
+        clock_us: impl Fn() -> i64,
+    ) -> Result<PostDispatch> {
         let ids: Vec<&str> = revisions.iter().map(|(id, _)| *id).collect();
         check_context(&ids)?;
         let sha256 = sha256.map(|hash| hash.as_slice());
         let meta = file.map(serde_json::to_string).transpose()?;
-        self.transaction(now, |tx| {
+        self.transaction(clock_us() / MICROS_PER_SECOND, |tx| {
+            // Lock acquisition and pruning can span the end of a citation
+            // lease or a rate window. Sample again inside the write transaction.
+            let check_us = clock_us();
+            let now = check_us / MICROS_PER_SECOND;
             let session = route.session_id.to_string();
-            // A proactive attempt has no context and cannot start here.
             let Some(position) = tx.query_row(
                 "SELECT position FROM outbound_entries WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3
-                 AND send_id=?4 AND (?5 IS NULL OR parent=?5) AND state='pending' AND post_started=0",
+                 AND send_id=?4 AND (?5 IS NULL OR parent=?5) AND state='pending' AND post_started=0
+                 AND legacy_standalone_echo IS NULL",
                 params![route.guild_id, route.channel_id, session, send_id, parent],
                 |r| r.get::<_, i64>(0),
             ).optional()? else {
-                return Ok(false);
+                return Ok(PostDispatch::Changed);
             };
             ensure!(reserved_context(tx, position)? == ids, "send context mismatch");
             let mut targets = Vec::with_capacity(revisions.len());
             for (id, revision) in revisions {
                 match target(tx, route, id, now)? {
-                    Some(t) if t.matches(revision) => targets.push(t.id),
-                    _ => return Ok(false),
+                    Some(t) if t.matches(revision) => targets.push(t),
+                    _ => return Ok(PostDispatch::Changed),
                 }
+            }
+            let charges: u32 = tx.query_row(
+                "SELECT count(*) FROM outbound_entries WHERE guild_id=?1 AND channel_id=?2
+                 AND dispatch_at_us > ?3",
+                params![route.guild_id, route.channel_id, check_us.saturating_sub(micros(POST_WINDOW))],
+                |r| r.get(0),
+            )?;
+            if charges >= limit {
+                // A crash between the cap check and caller settlement must
+                // preserve the refusal on the next lookup or replay.
+                tx.execute(
+                    "UPDATE outbound_entries SET state='refused', result=?2, settled_at=?3
+                     WHERE position=?1",
+                    params![position, json!({"state":"refused","reason":"rate_limited"}).to_string(), now],
+                )?;
+                return Ok(PostDispatch::RateLimited);
             }
             // A rate-limited retry must dispatch exactly the same upload.
             let started = tx.execute(
-                "UPDATE outbound_entries SET post_started=1,attachment_sha256=?2,attachment_meta=?3
+                "UPDATE outbound_entries SET post_started=1,dispatch_at_us=?4,attachment_sha256=?2,attachment_meta=?3
                  WHERE position=?1 AND (attachment_sha256 IS NULL
                      OR (attachment_sha256 IS ?2 AND attachment_meta IS ?3))",
-                params![position, sha256, meta],
+                params![position, sha256, meta, IN_FLIGHT],
             )? == 1;
-            if started {
-                let mut used = tx.prepare("UPDATE reply_targets SET used=1 WHERE envelope_id=?1")?;
-                for id in targets {
-                    used.execute([id])?;
-                }
+            if !started {
+                return Ok(PostDispatch::Changed);
             }
-            Ok(started)
+            let mut used = tx.prepare("UPDATE reply_targets SET used=1 WHERE envelope_id=?1")?;
+            for t in &targets {
+                used.execute([t.id])?;
+            }
+            Ok(PostDispatch::Ready(targets.iter().map(|t| t.expires_at).min()))
         })
     }
 
@@ -581,7 +732,7 @@ impl Journal {
     pub fn post_rejected(&self, route: &Route, send_id: &str, now: i64) -> Result<bool> {
         self.transaction(now, |tx| {
             let rejected = tx.execute(
-                "UPDATE outbound_entries SET post_started=0 WHERE guild_id=?1 AND channel_id=?2
+                "UPDATE outbound_entries SET post_started=0,dispatch_at_us=NULL WHERE guild_id=?1 AND channel_id=?2
                  AND session_id=?3 AND send_id=?4 AND state='pending' AND post_started=1",
                 params![
                     route.guild_id,
@@ -590,9 +741,6 @@ impl Journal {
                     send_id
                 ],
             )? == 1;
-            if rejected {
-                proactive::release_dispatch(tx, send_id)?;
-            }
             Ok(rejected)
         })
     }
@@ -604,11 +752,22 @@ impl Journal {
         outcome: &Value,
         now: i64,
     ) -> Result<Value> {
-        let state = outcome["state"].as_str().context("missing send outcome")?;
-        ensure!(
-            matches!(state, "refused" | "unknown"),
-            "invalid send outcome"
-        );
+        self.finish_attempt(route, send_id, outcome, now, micros(now))
+    }
+
+    pub(crate) fn finish_attempt(
+        &self,
+        route: &Route,
+        send_id: &str,
+        outcome: &Value,
+        now: i64,
+        dispatched_us: i64,
+    ) -> Result<Value> {
+        let state = match outcome["state"].as_str() {
+            Some("refused") => "refused",
+            Some("unknown") => "unknown",
+            _ => anyhow::bail!("invalid send outcome"),
+        };
         let mut result = json!({"state":state});
         if state == "refused" {
             let reason = outcome["reason"]
@@ -625,6 +784,7 @@ impl Journal {
                             | "deleted"
                             | "history_gap"
                             | "interrupted_before_post"
+                            | "rate_limited"
                     )
                 })
                 .context("invalid send refusal")?;
@@ -639,18 +799,25 @@ impl Journal {
                 result["message_ids"] = ids.clone();
             }
         }
-        self.transaction(now, |tx| {
-            let settled = tx.execute(
-                "UPDATE outbound_entries SET state=?5,result=?6,settled_at=?7
-                 WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND send_id=?4 AND state='pending'",
-                params![route.guild_id, route.channel_id, route.session_id.to_string(), send_id, state,
-                    result.to_string(), (state == "refused").then_some(now)],
-            )?;
-            if settled == 1 && state == "refused" {
-                proactive::release_dispatch(tx, send_id)?;
-            }
+        let outcome = Settlement {
+            route: route.clone(),
+            send_id: send_id.to_owned(),
+            state,
+            result: result.to_string(),
+            settled_at: (state == "refused").then_some(now),
+            dispatched_us,
+        };
+        let saved = self.transaction(now, |tx| {
+            outcome.apply(tx)?;
             send_result(tx, route, send_id)
-        })
+        });
+        if saved.is_err() {
+            self.unsettled
+                .lock()
+                .map_err(|_| anyhow!("settlement mutex poisoned"))?
+                .push(outcome);
+        }
+        saved
     }
 
     pub fn post_author(&self, route: &Route, message: &str) -> Result<Option<String>> {
@@ -668,9 +835,8 @@ impl Journal {
         ).optional()?)
     }
 
-    /// Of `messages`, the posts by `bot` on this route that confirm an
-    /// ordinary send citing any of `sources`. Proactive and passive posts
-    /// cite nothing and never match. Read-only.
+    /// Of `messages`, the posts by `bot` on this route that confirm a
+    /// send citing any of `sources`. Read-only.
     pub fn conversation_posts(
         &self,
         route: &Route,
@@ -706,6 +872,24 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn post_by_send_id(&self, route: &Route, send_id: &str) -> Result<Option<Value>> {
+        checked_id(send_id)?;
+        let db = self.db()?;
+        let mut q = db.prepare(
+            "SELECT coalesce(p.result,a.result) AS result,a.send_id,
+             nullif(lower(hex(a.attachment_sha256)),'') AS attachment_sha256
+             FROM outbound_entries a LEFT JOIN outbound_entries p ON p.position=a.receipt_position
+             WHERE a.guild_id=?1 AND a.channel_id=?2 AND a.session_id=?3 AND a.send_id=?4",
+        )?;
+        let mut rows = q.query(params![
+            route.guild_id,
+            route.channel_id,
+            route.session_id.to_string(),
+            send_id
+        ])?;
+        rows.next()?.map(entry_value).transpose()
+    }
+
     pub fn entries(
         &self,
         route: &Route,
@@ -719,13 +903,13 @@ impl Journal {
         // Every cited source finds an attempt. A receipt without a matched
         // attempt is found only through its visible Discord parent.
         let mut q = db.prepare(
-            "SELECT e.position,e.result,coalesce(e.send_id,a.send_id),
-             nullif(lower(hex(coalesce(e.attachment_sha256,a.attachment_sha256))), '')
+            "SELECT e.position,e.result,coalesce(e.send_id,a.send_id) AS send_id,
+             nullif(lower(hex(coalesce(e.attachment_sha256,a.attachment_sha256))), '') AS attachment_sha256
              FROM outbound_entries e
              LEFT JOIN outbound_entries a ON a.receipt_position=e.position
              WHERE e.guild_id=?1 AND e.channel_id=?2 AND e.session_id=?3
              AND e.position>?5 AND e.receipt_position IS NULL
-             AND ((e.send_id IS NULL AND e.parent=?4) OR EXISTS (SELECT 1 FROM outbound_context c
+             AND (e.parent=?4 OR EXISTS (SELECT 1 FROM outbound_context c
                  WHERE c.message_id=?4 AND c.position IN (e.position, a.position)))
              ORDER BY e.position LIMIT ?6",
         )?;
@@ -739,17 +923,21 @@ impl Journal {
         ])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
-            let mut value: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
-            if let Some(id) = row.get::<_, Option<String>>(2)? {
-                value["send_id"] = id.into()
-            }
-            if let Some(hash) = row.get::<_, Option<String>>(3)? {
-                value["attachment_sha256"] = hash.into()
-            }
-            entries.push((row.get(0)?, value));
+            entries.push((row.get(0)?, entry_value(row)?));
         }
         Ok(entries)
     }
+}
+
+fn entry_value(row: &rusqlite::Row<'_>) -> Result<Value> {
+    let mut value: Value = serde_json::from_str(row.get_ref("result")?.as_str()?)?;
+    if let Some(id) = row.get::<_, Option<String>>("send_id")? {
+        value["send_id"] = id.into()
+    }
+    if let Some(hash) = row.get::<_, Option<String>>("attachment_sha256")? {
+        value["attachment_sha256"] = hash.into()
+    }
+    Ok(value)
 }
 
 fn projection(route: &Route, message: &str, parent: Option<&str>, body: &Value) -> Result<Value> {
@@ -1009,10 +1197,8 @@ struct DispatchedAttempt {
 }
 
 // Resolve the Discord binding before assigning ownership or queuing any echo.
-// An unresolved dispatch can outlive both its Muse route and its proactive offer.
-// Every attempt confirms only a post with exactly its uploads: none for text,
-// including every proactive attempt, and the staged file for an image. Unknown
-// files never confirm an attempt.
+// An unresolved dispatch can outlive its Muse route. Confirm only a post
+// with exactly the reserved uploads, even when its visible text was withheld.
 fn dispatched_attempt(
     tx: &Transaction<'_>,
     route: &Route,
@@ -1025,8 +1211,7 @@ fn dispatched_attempt(
     };
     let row = tx.query_row(
         "SELECT a.position,a.session_id,
-            (a.parent IS NOT NULL OR EXISTS(SELECT 1 FROM outbound_context c WHERE c.position=a.position)
-             OR EXISTS(SELECT 1 FROM proactive_offers o WHERE o.id=a.send_id AND o.state='spent')),
+            coalesce(a.legacy_standalone_echo,1),
             a.attachment_sha256 IS NOT NULL, a.attachment_meta
          FROM outbound_entries a WHERE a.guild_id=?1 AND a.channel_id=?2 AND a.parent IS ?3 AND a.send_id=?4
          AND a.state IN ('pending','unknown') AND a.post_started=1 AND a.receipt_position IS NULL",
@@ -1196,7 +1381,6 @@ impl Journal {
                 && body.get("related_message_id").is_none()
         });
         let (result, gap) = self.transaction(now, |tx| {
-            proactive::observe_create(tx, observed_route, Some(message), now)?;
             let attempt = match send_id {
                 Some(id) => dispatched_attempt(tx, observed_route, parent, id, files)?,
                 None => None,

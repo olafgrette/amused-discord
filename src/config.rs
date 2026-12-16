@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::Path;
 
@@ -13,7 +14,6 @@ mod private_links;
 use private_links::private_targets;
 
 pub const SKILL_FILE: &str = "amused-discord/SKILL.md";
-pub(crate) const DEFAULT_PROACTIVE_COOLDOWN_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -26,7 +26,8 @@ pub struct Config {
     pub routes: BTreeMap<String, Route>,
     pub owner_user_id: String,
     pub muse_skills_dir: String,
-    proactive_cooldowns: BTreeMap<String, i64>,
+    post_rate_limits: BTreeMap<String, NonZeroU32>,
+    agent_bot_ids: BTreeMap<String, BTreeSet<String>>,
     bot_token: String,
     private_phrases: Vec<String>,
 }
@@ -55,9 +56,14 @@ struct FileConfig {
 struct Guild {
     channels: BTreeMap<String, String>,
     #[serde(default)]
-    proactive_channels: Vec<String>,
+    post_rate_limit_per_minute: BTreeMap<String, NonZeroU32>,
     #[serde(default)]
-    proactive_cooldown_minutes: BTreeMap<String, u64>,
+    agent_bot_ids: BTreeMap<String, Vec<String>>,
+    // Old configurations can keep these keys after the scheduler is removed.
+    #[serde(rename = "proactive_channels")]
+    _proactive_channels: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "proactive_cooldown_minutes")]
+    _proactive_cooldown_minutes: Option<serde::de::IgnoredAny>,
 }
 
 pub fn valid_id(s: &str) -> bool {
@@ -99,33 +105,32 @@ impl Config {
         );
 
         let mut routes = BTreeMap::new();
-        let mut proactive_cooldowns = BTreeMap::new();
+        let mut post_rate_limits = BTreeMap::new();
+        let mut agent_bot_ids = BTreeMap::new();
         let mut sessions = BTreeSet::new();
         ensure!(!raw.guilds.is_empty(), "guilds must contain a route");
-        for (guild_id, mut guild) in raw.guilds {
+        for (guild_id, guild) in raw.guilds {
             ensure!(valid_id(&guild_id), "invalid guild ID");
             ensure!(!guild.channels.is_empty(), "guild has no channels");
-            for id in guild.proactive_channels {
+            for (channel, limit) in guild.post_rate_limit_per_minute {
                 ensure!(
-                    guild.channels.contains_key(&id),
-                    "proactive channel has no route in this guild"
+                    guild.channels.contains_key(&channel),
+                    "post rate limit has no channel route in this guild"
                 );
-                let seconds = match guild.proactive_cooldown_minutes.remove(&id) {
-                    Some(minutes) => i64::try_from(minutes)
-                        .ok()
-                        .and_then(|minutes| minutes.checked_mul(60))
-                        .context("proactive cooldown exceeds the supported duration")?,
-                    None => DEFAULT_PROACTIVE_COOLDOWN_SECONDS,
-                };
-                ensure!(
-                    proactive_cooldowns.insert(id, seconds).is_none(),
-                    "duplicate proactive channel"
-                );
+                post_rate_limits.insert(channel, limit);
             }
-            ensure!(
-                guild.proactive_cooldown_minutes.is_empty(),
-                "proactive cooldown requires an enabled channel in the same guild"
-            );
+            for (channel, authors) in guild.agent_bot_ids {
+                ensure!(
+                    guild.channels.contains_key(&channel),
+                    "agent bot IDs have no channel route in this guild"
+                );
+                let mut ids = BTreeSet::new();
+                for author in authors {
+                    ensure!(valid_id(&author), "invalid agent bot ID");
+                    ensure!(ids.insert(author), "duplicate agent bot ID in channel");
+                }
+                agent_bot_ids.insert(channel, ids);
+            }
             for (channel_id, session) in guild.channels {
                 ensure!(valid_id(&channel_id), "invalid channel ID");
                 let session_id =
@@ -168,7 +173,8 @@ impl Config {
         );
         Ok(Self {
             routes,
-            proactive_cooldowns,
+            post_rate_limits,
+            agent_bot_ids,
             owner_user_id: raw.owner_user_id,
             muse_skills_dir: raw.muse_skills_dir,
             bot_token,
@@ -180,12 +186,16 @@ impl Config {
         &self.bot_token
     }
 
-    pub(crate) fn proactive_enabled(&self, channel_id: &str) -> bool {
-        self.proactive_cooldowns.contains_key(channel_id)
+    pub fn post_rate_limit_per_minute(&self, channel_id: &str) -> u32 {
+        self.post_rate_limits
+            .get(channel_id)
+            .map_or(30, |n| n.get())
     }
 
-    pub(crate) fn proactive_cooldown_seconds(&self, channel_id: &str) -> Option<i64> {
-        self.proactive_cooldowns.get(channel_id).copied()
+    pub(crate) fn allows_agent_bot(&self, channel_id: &str, author_id: &str) -> bool {
+        self.agent_bot_ids
+            .get(channel_id)
+            .is_some_and(|bots| bots.contains(author_id))
     }
 
     pub fn sensitive(&self, s: &str) -> bool {
@@ -488,72 +498,78 @@ muse_skills_dir = "workspace/custom-skills"
         Config::load(&config, Some(dir.path()))
     }
 
+    fn configure_guild(settings: &str) -> Result<Config> {
+        let source = BASE.replace(
+            "[guilds.\"8000\".channels]",
+            &format!("[guilds.\"8000\"]\n{settings}\n[guilds.\"8000\".channels]"),
+        );
+        load(
+            &format!(
+                "{source}\n[guilds.\"9000\".channels]\n\"9100\" = \"603975d7-ae79-4320-b154-5af11414b123\""
+            ),
+            Some(TOKEN),
+        )
+    }
+
     #[test]
-    fn proactive_channels_require_an_explicit_route_in_the_same_guild() {
-        assert!(!load(BASE, Some(TOKEN)).unwrap().proactive_enabled("8100"));
-        let configure = |ids: &str| {
-            let source = BASE.replace(
-                "[guilds.\"8000\".channels]",
-                &format!(
-                    "[guilds.\"8000\"]\nproactive_channels = [{ids}]\n[guilds.\"8000\".channels]"
-                ),
+    fn post_limits_are_positive_u32_and_scoped_to_the_guild_channel() {
+        let cfg =
+            configure_guild("post_rate_limit_per_minute = {'8100'=1,'8101'=4294967295}").unwrap();
+        assert_eq!(cfg.post_rate_limit_per_minute("8100"), 1);
+        assert_eq!(cfg.post_rate_limit_per_minute("8101"), u32::MAX);
+        assert_eq!(cfg.post_rate_limit_per_minute("9100"), 30);
+        for entry in [
+            "'8100'=0",
+            "'8100'=-1",
+            "'8100'=4294967296",
+            "'8100'=0.5",
+            "'8100'='1'",
+            "'8199'=1",
+            "'9100'=1",
+        ] {
+            assert!(
+                configure_guild(&format!("post_rate_limit_per_minute = {{{entry}}}")).is_err(),
+                "{entry}"
             );
-            load(
-                &format!(
-                    "{source}\n[guilds.\"9000\".channels]\n\"9100\" = \"603975d7-ae79-4320-b154-5af11414b123\""
-                ),
-                Some(TOKEN),
-            )
-        };
-        let selected = configure("\"8100\"").unwrap();
-        assert!(selected.proactive_enabled("8100"));
-        assert!(!selected.proactive_enabled("8101"));
-        assert!(!configure("").unwrap().proactive_enabled("8100"));
-        for invalid in ["\"9100\"", "\"8100\", \"8100\"", "\"08100\"", "8100"] {
-            assert!(configure(invalid).is_err());
         }
     }
 
     #[test]
-    fn proactive_cooldowns_apply_only_to_enabled_channels_in_their_guild() {
-        let configure = |overrides: &str| {
-            let source = BASE.replace(
-                "[guilds.\"8000\".channels]",
-                &format!(
-                    "[guilds.\"8000\"]\nproactive_channels = [\"8100\", \"8101\"]\n\
-                     proactive_cooldown_minutes = {{ {overrides} }}\n[guilds.\"8000\".channels]"
-                ),
-            );
-            load(
-                &format!(
-                    "{source}\n[guilds.\"9000\".channels]\n\"9100\" = \"603975d7-ae79-4320-b154-5af11414b123\""
-                ),
-                Some(TOKEN),
-            )
-        };
-        let config = configure("\"8100\" = 90").unwrap();
-        assert_eq!(config.proactive_cooldown_seconds("8100"), Some(90 * 60));
-        assert_eq!(config.proactive_cooldown_seconds("8101"), Some(24 * 3600));
-        assert_eq!(config.proactive_cooldown_seconds("9100"), None);
-        let config = configure("\"8100\" = 0, \"8101\" = 43200").unwrap();
-        assert_eq!(config.proactive_cooldown_seconds("8100"), Some(0));
-        assert_eq!(config.proactive_cooldown_seconds("8101"), Some(30 * 86400));
-        for invalid in [
-            "\"9100\" = 60",
-            "\"8199\" = 60",
-            "\"8100\" = -1",
-            "\"8100\" = 0.5",
-            "\"8100\" = \"60\"",
-            "\"8100\" = 9223372036854775807",
-            "\"8100\" = 60, \"8100\" = 120",
+    fn agent_bot_ids_are_unique_snowflakes_per_routed_channel() {
+        let cfg =
+            configure_guild("agent_bot_ids = {'8100'=['8300','8301'],'8101'=['8301']}").unwrap();
+        assert!(cfg.allows_agent_bot("8100", "8300"));
+        assert!(cfg.allows_agent_bot("8100", "8301"));
+        assert!(cfg.allows_agent_bot("8101", "8301"));
+        assert!(!cfg.allows_agent_bot("8101", "8300"));
+        assert!(!cfg.allows_agent_bot("9100", "8301"));
+        assert!(!cfg.allows_agent_bot("8100", "8399"));
+        for entry in [
+            "'8100'=['8300','8300']",
+            "'8100'=['0']",
+            "'8100'=['08300']",
+            "'8100'=['18446744073709551616']",
+            "'8100'=[8300]",
+            "'8100'='8300'",
+            "'8199'=['8300']",
+            "'9100'=['8300']",
         ] {
-            assert!(configure(invalid).is_err(), "{invalid}");
+            assert!(
+                configure_guild(&format!("agent_bot_ids = {{{entry}}}")).is_err(),
+                "{entry}"
+            );
         }
-        let disabled = BASE.replace(
-            "[guilds.\"8000\".channels]",
-            "[guilds.\"8000\"]\nproactive_cooldown_minutes = { \"8100\" = 60 }\n[guilds.\"8000\".channels]",
-        );
-        assert!(load(&disabled, Some(TOKEN)).is_err());
+    }
+
+    #[test]
+    fn legacy_proactive_settings_leave_default_posting_policy_in_effect() {
+        let cfg = configure_guild(
+            "proactive_channels = ['8100']\nproactive_cooldown_minutes = {'8100'=2}",
+        )
+        .unwrap();
+        assert_eq!(cfg.post_rate_limit_per_minute("8100"), 30);
+        assert_eq!(cfg.post_rate_limit_per_minute("8101"), 30);
+        assert!(!cfg.allows_agent_bot("8100", "8300"));
     }
 
     #[test]
