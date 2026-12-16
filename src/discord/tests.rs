@@ -72,6 +72,9 @@ impl Peer {
             owner_user_id = "84"
             private_phrases = ["private"]
             muse_skills_dir = "skills"
+            [guilds."80"]
+            privacy_memory = {"81" = "friends"}
+            bot_exchange_limit = {"81" = 0}
             [guilds."80".channels]
             "81" = "502975d7-ae79-4320-b154-5af11414b781"
             "82" = "502975d7-ae79-4320-b154-5af11414b782"
@@ -303,7 +306,11 @@ async fn lists_only_accessible_routes_and_filters_names() {
     ])
     .await;
     let one = peer.call("discord.list_channels", json!({"limit":1})).await;
-    assert_eq!(one["channels"], json!([{"channel_id":"81"}]));
+    assert_eq!(
+        one,
+        json!({"channels":[{"channel_id":"81","privacy_memory":"friends","bot_exchange_limit":0}],
+            "next_cursor":"channels:offset:1"})
+    );
     let two = peer
         .call(
             "discord.list_channels",
@@ -312,7 +319,8 @@ async fn lists_only_accessible_routes_and_filters_names() {
         .await;
     assert_eq!(
         two,
-        json!({"channels":[{"channel_id":"84","name":"builds"}],"next_cursor":null})
+        json!({"channels":[{"channel_id":"84","name":"builds","privacy_memory":"public-only",
+            "bot_exchange_limit":6}],"next_cursor":null})
     );
     peer.finish().await;
 }
@@ -360,7 +368,8 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
         .await;
     assert_eq!(
         third,
-        json!({"channels":[{"channel_id":"83","name":"ok"}], "next_cursor":null})
+        json!({"channels":[{"channel_id":"83","name":"ok","privacy_memory":"public-only",
+            "bot_exchange_limit":6}], "next_cursor":null})
     );
     peer.finish().await;
 }
@@ -368,14 +377,13 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
 #[tokio::test]
 async fn history_advances_across_withheld_rows_and_orders_each_page() {
     let mut steps = vec![];
+    let mut newest = message("106", "newest");
+    newest["privacy_memory"] = "nothing".into();
+    newest["bot_exchange_limit"] = 200.into();
     for (suffix, messages) in [
         (
             "",
-            vec![
-                message("106", "newest"),
-                message("105", "older"),
-                message("104", "private"),
-            ],
+            vec![newest, message("105", "older"), message("104", "private")],
         ),
         (
             "&before=105",
@@ -401,11 +409,17 @@ async fn history_advances_across_withheld_rows_and_orders_each_page() {
     let mut args = json!({"channel_id":"81","limit":2});
     for expected in [vec!["105", "106"], vec![], vec!["101", "102"]] {
         let page = peer.call("discord.read", args.clone()).await;
+        assert_eq!(page["privacy_memory"], "friends");
+        assert_eq!(page["bot_exchange_limit"], 0);
         let ids: Vec<_> = page["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|m| m["message_id"].as_str().unwrap())
+            .map(|m| {
+                assert!(m.get("privacy_memory").is_none());
+                assert!(m.get("bot_exchange_limit").is_none());
+                m["message_id"].as_str().unwrap()
+            })
             .collect();
         assert_eq!(ids, expected);
         args["cursor"] = page["next_cursor"].clone();
@@ -415,22 +429,47 @@ async fn history_advances_across_withheld_rows_and_orders_each_page() {
 }
 
 #[tokio::test]
-async fn overflowing_row_starts_the_next_page() {
-    let big = "😀".repeat(3500);
+async fn history_includes_policy_in_the_exact_page_limit() {
+    let path = "GET /channels/81/messages?limit=21";
+    let mut args = json!({"channel_id":"81"});
+    // Measure the projected fields and wrapper once with empty message text.
     let mut steps = Vec::from(scopes());
     steps.push(http(
-        "GET /channels/81/messages?limit=21",
+        path,
         200,
-        json!([message("102", &big), message("101", &big)]),
+        json!([message("102", ""), message("101", "")]),
     ));
+    let probe = Peer::new(steps).await;
+    let base = probe.call("discord.read", args.clone()).await;
+    assert_eq!(base["messages"].as_array().unwrap().len(), 2);
+    probe.finish().await;
+
+    let remaining = PAGE_BYTES - ascii_json_len(&base);
+    // Each pair of emoji adds 24 bytes after ASCII escaping.
+    let newer = "😀".repeat(remaining / 24);
+    let older = newer.clone() + &"x".repeat(remaining % 24);
+    let overflow = older.clone() + "x";
+    let mut steps = vec![];
+    for text in [&older, &overflow] {
+        steps.extend(scopes());
+        steps.push(http(
+            path,
+            200,
+            json!([message("102", &newer), message("101", text)]),
+        ));
+    }
     steps.extend(scopes());
     steps.push(http(
         "GET /channels/81/messages?limit=21&before=102",
         200,
-        json!([message("101", &big)]),
+        json!([message("101", &overflow)]),
     ));
     let peer = Peer::new(steps).await;
-    let mut args = json!({"channel_id":"81"});
+    let exact = peer.call("discord.read", args.clone()).await;
+    assert_eq!(ascii_json_len(&exact), PAGE_BYTES);
+    assert_eq!(exact["messages"].as_array().unwrap().len(), 2);
+    assert!(exact["next_cursor"].is_null());
+
     for id in ["102", "101"] {
         let page = peer.call("discord.read", args.clone()).await;
         assert!(ascii_json_len(&page) <= PAGE_BYTES);
@@ -446,25 +485,22 @@ async fn overflowing_row_starts_the_next_page() {
 #[tokio::test]
 async fn empty_history_requires_permission_and_http_errors_fail_closed() {
     let mut steps = vec![];
+    let path = "GET /channels/82/messages?limit=21";
     for bits in [1 << 10, HISTORY] {
-        steps.extend(scopes());
-        steps.push(http("GET /channels/81/messages?limit=21", 200, json!([])));
-        steps.push(perms("81", bits));
+        steps.extend([app(), channel("82", "80", "room")]);
+        steps.push(http(path, 200, json!([])));
+        steps.push(perms("82", bits));
     }
-    steps.extend(scopes());
-    steps.push(http(
-        "GET /channels/81/messages?limit=21",
-        500,
-        json!({"message":"private"}),
-    ));
+    steps.extend([app(), channel("82", "80", "room")]);
+    steps.push(http(path, 500, json!({"message":"private"})));
     let peer = Peer::new(steps).await;
     for expected in [
         Failure::Forbidden.response(),
-        page("messages", vec![], None),
+        json!({"messages":[], "next_cursor":null, "privacy_memory":"public-only", "bot_exchange_limit":6}),
         Failure::Unavailable.response(),
     ] {
         assert_eq!(
-            peer.call("discord.read", json!({"channel_id":"81"})).await,
+            peer.call("discord.read", json!({"channel_id":"82"})).await,
             expected
         );
     }
@@ -578,6 +614,10 @@ async fn recovery_pages_fit_with_large_escaped_text_and_refilter_old_receipts() 
         )
         .await;
     assert_eq!(first["trigger"]["state"], "active");
+    assert_eq!(first["privacy_memory"], "friends");
+    assert_eq!(first["bot_exchange_limit"], 0);
+    assert!(first["trigger"].get("privacy_memory").is_none());
+    assert!(first["trigger"].get("bot_exchange_limit").is_none());
     assert_eq!(first["entries"], json!([]));
     assert!(ascii_json_len(&first) <= PAGE_BYTES);
     args["cursor"] = first["next_cursor"]
@@ -607,13 +647,85 @@ async fn recovery_pages_fit_with_large_escaped_text_and_refilter_old_receipts() 
         )
         .await;
     assert!(next.get("trigger").is_none());
+    assert_eq!(next["privacy_memory"], "friends");
+    assert_eq!(next["bot_exchange_limit"], 0);
     assert!(ascii_json_len(&next) <= PAGE_BYTES);
     assert_eq!(next["entries"][0]["message_id"], "101");
+    assert!(next["entries"][0].get("privacy_memory").is_none());
+    assert!(next["entries"][0].get("bot_exchange_limit").is_none());
     assert_eq!(next["entries"][1]["context_state"], "filtered");
     assert!(next["entries"][1].get("text").is_none());
     assert!(next["entries"][1].get("attachments").is_none());
     assert!(next["next_cursor"].is_null());
     assert!(!next.to_string().contains("private"));
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn delivery_replaces_old_policy_even_for_metadata_and_bounds_large_messages() {
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        steps.extend(scopes());
+        steps.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+    }
+    steps.push(http(
+        "GET /channels/81/messages/100",
+        200,
+        message("100", "private"),
+    ));
+    let peer = Peer::new(steps).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let now = now_seconds();
+    let old = json!({
+        "v":1, "event":"update", "guild_id":"80", "channel_id":"81",
+        "message_id":"100", "author_id":"84", "is_owner_message":true,
+        "context_state":"filtered", "privacy_memory":"nothing", "bot_exchange_limit":6
+    });
+    journal.enqueue(route, "filtered", &old, now).unwrap();
+    let mut item = journal.peek(route, now).unwrap().unwrap();
+    for recheck in [false, true] {
+        if recheck {
+            item.body["text"] = "previously visible".into();
+        }
+        let DeliveryView::Ready { body, .. } = peer.discord.delivery_view(route, &item).await
+        else {
+            panic!("expected a metadata-only update");
+        };
+        assert_eq!(body["context_state"], "filtered");
+        assert!(body.get("text").is_none());
+        assert_eq!(body["privacy_memory"], "friends");
+        assert_eq!(body["bot_exchange_limit"], 0);
+    }
+    let mut full = json!({"text":""});
+    full["text"] = "a".repeat(60 * 1024 - ascii_json_len(&full)).into();
+    let result = peer.discord.finish_delivery(route, full, None).unwrap();
+    assert!(ascii_json_len(&result) <= 60 * 1024);
+    assert_eq!(result["privacy_memory"], "friends");
+    assert_eq!(result["bot_exchange_limit"], 0);
+    assert_eq!(result["truncated_fields"], json!(["text"]));
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn text_reply_reserves_room_for_a_later_parent_withdrawal() {
+    let peer = Peer::new(vec![]).await;
+    let route = &peer.discord.config.routes["81"];
+    let mut body = json!({
+        "text":"", "reply_to":"99", "reply_context":{"state":"deleted"}
+    });
+    peer.discord.config.stamp_policy("81", &mut body);
+    body["text"] = "a".repeat(60 * 1024 - ascii_json_len(&body)).into();
+    let mut result = peer.discord.finish_delivery(route, body, None).unwrap();
+    result["reply_context"] = json!({"state":"unavailable"});
+    assert!(
+        ascii_json_len(&result) <= 60 * 1024,
+        "{}",
+        ascii_json_len(&result)
+    );
+    assert_eq!(result["privacy_memory"], "friends");
+    assert_eq!(result["bot_exchange_limit"], 0);
     peer.finish().await;
 }
 

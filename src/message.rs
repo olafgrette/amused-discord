@@ -480,9 +480,9 @@ fn fields(
 }
 
 pub(crate) fn finish_projection(mut out: Value, attachment_id: Option<&str>) -> Option<Value> {
-    // After image staging the journal can still replace a short parent state with
-    // "unavailable". Reserve any growth before truncating the projected fields.
-    let reserve = if out.get("image").is_some() && out["reply_to"].is_string() {
+    // The journal can replace a short parent state with "unavailable" after
+    // projection, including on text-only replies. Reserve space before trimming.
+    let reserve = if out["reply_to"].is_string() {
         ascii_json_len(&json!({"state":"unavailable"}))
             .saturating_sub(ascii_json_len(&out["reply_context"]))
     } else {

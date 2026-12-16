@@ -133,13 +133,10 @@ fn position<'a>(cursor: Option<&'a str>, prefix: &str) -> Result<Option<&'a str>
         .transpose()
 }
 
-fn page(key: &str, rows: Vec<Value>, cursor: Option<String>) -> Value {
-    json!({(key):rows, "next_cursor":cursor})
-}
-
 // Compute the complete page size with its candidate cursor before consuming a row.
-fn fits(key: &str, row_bytes: usize, cursor: &Option<String>) -> bool {
-    ascii_json_len(&json!({(key):[], "next_cursor":cursor})) + row_bytes <= PAGE_BYTES
+fn fits(bytes_with_null_cursor: usize, cursor: &Option<String>) -> bool {
+    bytes_with_null_cursor - ascii_json_len(&Value::Null) + ascii_json_len(&json!(cursor))
+        <= PAGE_BYTES
 }
 
 impl Discord {
@@ -290,6 +287,18 @@ impl Discord {
         self.config.routes.get(id).ok_or(Failure::Forbidden)
     }
 
+    fn finish_delivery(
+        &self,
+        route: &Route,
+        mut body: Value,
+        attachment_id: Option<&str>,
+    ) -> Result<Value> {
+        // Even metadata-only events can predate a policy change. Apply the
+        // current policy before reserving space for optional content.
+        self.config.stamp_policy(&route.channel_id, &mut body);
+        crate::message::finish_projection(body, attachment_id).ok_or(Failure::Unavailable)
+    }
+
     /// A pending envelope may outlive its source, its quoted parent, a
     /// permission grant, or the privacy policy that first admitted its text.
     pub(crate) async fn delivery_view(
@@ -319,7 +328,7 @@ impl Discord {
                 }
                 if queued.get("text").is_none() {
                     return Ok(DeliveryView::Ready {
-                        body: queued.clone(),
+                        body: self.finish_delivery(route, queued.clone(), None)?,
                         image: None,
                         observation: None,
                     });
@@ -379,7 +388,7 @@ impl Discord {
                             "context_state": state,
                         });
                         return Ok(DeliveryView::Ready {
-                            body,
+                            body: self.finish_delivery(route, body, None)?,
                             image: None,
                             observation: Some(SourceRevision {
                                 revision,
@@ -448,8 +457,7 @@ impl Discord {
                         }
                     }
                 }
-                let body = crate::message::finish_projection(body, candidate.map(|c| c.id))
-                    .ok_or(Failure::Unavailable)?;
+                let body = self.finish_delivery(route, body, candidate.map(|c| c.id))?;
                 return Ok(DeliveryView::Ready {
                     body,
                     image,
@@ -615,6 +623,7 @@ impl Discord {
         let channel = self.channel(route, deadline).await?;
         self.history_permission(&channel, bot, deadline).await?;
         let mut row = json!({"channel_id":route.channel_id});
+        self.config.stamp_policy(&route.channel_id, &mut row);
         if let Some(name) = channel["name"]
             .as_str()
             .and_then(|s| self.config.inbound_text(s))
@@ -636,8 +645,9 @@ impl Discord {
             None => 0,
         };
         let bot = self.bot_with_content_access(deadline).await?;
+        let mut page = json!({"channels":[], "next_cursor":null});
         let mut rows = vec![];
-        let mut bytes = 0;
+        let mut bytes = ascii_json_len(&page);
         let mut consumed = start;
         let cursor = |index| (index < routes.len()).then(|| format!("channels:offset:{index}"));
         // Finish the page with the last completed position if a later request stalls.
@@ -648,17 +658,17 @@ impl Discord {
             let result =
                 timeout_at(scan_deadline, self.channel_row(route, &bot, scan_deadline)).await;
             let row = match result.unwrap_or(Err(Failure::Unavailable)) {
-                Ok(row) => row,
-                Err(Failure::Forbidden | Failure::Missing) => {
-                    consumed += 1;
-                    continue;
-                }
+                Ok(row) => Some(row),
+                Err(Failure::Forbidden | Failure::Missing) => None,
                 Err(Failure::Unavailable) if consumed > start => break,
                 Err(err) => return Err(err),
             };
             let next = cursor(consumed + 1);
-            let size = bytes + usize::from(!rows.is_empty()) + ascii_json_len(&row);
-            if !fits("channels", size, &next) {
+            let size = bytes
+                + row
+                    .as_ref()
+                    .map_or(0, |row| usize::from(!rows.is_empty()) + ascii_json_len(row));
+            if !fits(size, &next) {
                 if consumed == start {
                     return Err(Failure::Unavailable);
                 }
@@ -666,9 +676,13 @@ impl Discord {
             }
             bytes = size;
             consumed += 1;
-            rows.push(row);
+            if let Some(row) = row {
+                rows.push(row);
+            }
         }
-        Ok(page("channels", rows, cursor(consumed)))
+        page["channels"] = rows.into();
+        page["next_cursor"] = cursor(consumed).into();
+        Ok(page)
     }
 
     async fn read(&self, args: ReadArgs<'_>, deadline: Instant) -> Result<Value> {
@@ -700,8 +714,10 @@ impl Discord {
             return Err(Failure::Unavailable);
         }
         let mut previous = before.and_then(|s| s.parse::<u64>().ok());
+        let mut page = json!({"messages":[], "next_cursor":null});
+        self.config.stamp_policy(&route.channel_id, &mut page);
         let mut rows = vec![];
-        let mut bytes = 0;
+        let mut bytes = ascii_json_len(&page);
         let mut cursor = None;
         for (i, message) in raw.iter().take(limit).enumerate() {
             if Instant::now() >= deadline {
@@ -719,7 +735,7 @@ impl Discord {
             let next = (i + 1 < raw.len()).then(|| format!("{prefix}{id}"));
             if let Some(row) = project(message, route, name.as_deref(), &bot, &self.config) {
                 let size = bytes + usize::from(!rows.is_empty()) + ascii_json_len(&row);
-                if !fits("messages", size, &next) {
+                if !fits(size, &next) {
                     if rows.is_empty() {
                         return Err(Failure::Unavailable);
                     }
@@ -732,7 +748,9 @@ impl Discord {
             cursor = next;
         }
         rows.reverse();
-        Ok(page("messages", rows, cursor))
+        page["messages"] = rows.into();
+        page["next_cursor"] = cursor.into();
+        Ok(page)
     }
 
     async fn react(

@@ -22,12 +22,18 @@ pub struct Route {
     pub session_id: Uuid,
 }
 
+struct ChannelPolicy {
+    privacy_memory: String,
+    bot_exchange_limit: u32,
+}
+
 pub struct Config {
     pub routes: BTreeMap<String, Route>,
     pub owner_user_id: String,
     pub muse_skills_dir: String,
     post_rate_limits: BTreeMap<String, NonZeroU32>,
     agent_bot_ids: BTreeMap<String, BTreeSet<String>>,
+    channel_policies: BTreeMap<String, ChannelPolicy>,
     bot_token: String,
     private_phrases: Vec<String>,
 }
@@ -55,6 +61,12 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 struct Guild {
     channels: BTreeMap<String, String>,
+    default_privacy_memory: Option<String>,
+    default_bot_exchange_limit: Option<u32>,
+    #[serde(default)]
+    privacy_memory: BTreeMap<String, String>,
+    #[serde(default)]
+    bot_exchange_limit: BTreeMap<String, u32>,
     #[serde(default)]
     post_rate_limit_per_minute: BTreeMap<String, NonZeroU32>,
     #[serde(default)]
@@ -107,11 +119,23 @@ impl Config {
         let mut routes = BTreeMap::new();
         let mut post_rate_limits = BTreeMap::new();
         let mut agent_bot_ids = BTreeMap::new();
+        let mut channel_policies = BTreeMap::new();
         let mut sessions = BTreeSet::new();
         ensure!(!raw.guilds.is_empty(), "guilds must contain a route");
-        for (guild_id, guild) in raw.guilds {
+        for (guild_id, mut guild) in raw.guilds {
             ensure!(valid_id(&guild_id), "invalid guild ID");
             ensure!(!guild.channels.is_empty(), "guild has no channels");
+            let default_privacy_memory = guild
+                .default_privacy_memory
+                .unwrap_or_else(|| "public-only".into());
+            for mode in
+                std::iter::once(&default_privacy_memory).chain(guild.privacy_memory.values())
+            {
+                ensure!(
+                    matches!(mode.as_str(), "public-only" | "friends" | "nothing"),
+                    "invalid privacy_memory mode"
+                );
+            }
             for (channel, limit) in guild.post_rate_limit_per_minute {
                 ensure!(
                     guild.channels.contains_key(&channel),
@@ -137,6 +161,18 @@ impl Config {
                     Uuid::parse_str(&session).map_err(|_| anyhow!("invalid side-chat UUID"))?;
                 ensure!(!session_id.is_nil(), "nil side-chat UUID");
                 ensure!(sessions.insert(session_id), "duplicate side-chat UUID");
+                let policy = ChannelPolicy {
+                    privacy_memory: guild
+                        .privacy_memory
+                        .remove(&channel_id)
+                        .unwrap_or_else(|| default_privacy_memory.clone()),
+                    bot_exchange_limit: guild
+                        .bot_exchange_limit
+                        .remove(&channel_id)
+                        .or(guild.default_bot_exchange_limit)
+                        .unwrap_or(6),
+                };
+                channel_policies.insert(channel_id.clone(), policy);
                 let route = Route {
                     guild_id: guild_id.clone(),
                     channel_id: channel_id.clone(),
@@ -147,6 +183,10 @@ impl Config {
                     "duplicate channel ID"
                 );
             }
+            ensure!(
+                guild.privacy_memory.is_empty() && guild.bot_exchange_limit.is_empty(),
+                "channel policy has no channel route in this guild"
+            );
         }
         let bot_token = match raw.bot_token {
             Some(explicit) => explicit,
@@ -175,6 +215,7 @@ impl Config {
             routes,
             post_rate_limits,
             agent_bot_ids,
+            channel_policies,
             owner_user_id: raw.owner_user_id,
             muse_skills_dir: raw.muse_skills_dir,
             bot_token,
@@ -190,6 +231,13 @@ impl Config {
         self.post_rate_limits
             .get(channel_id)
             .map_or(30, |n| n.get())
+    }
+
+    /// Set the effective policy on an output object for a configured channel.
+    pub(crate) fn stamp_policy(&self, channel_id: &str, body: &mut serde_json::Value) {
+        let policy = &self.channel_policies[channel_id];
+        body["privacy_memory"] = policy.privacy_memory.as_str().into();
+        body["bot_exchange_limit"] = policy.bot_exchange_limit.into();
     }
 
     pub(crate) fn allows_agent_bot(&self, channel_id: &str, author_id: &str) -> bool {
@@ -509,6 +557,94 @@ muse_skills_dir = "workspace/custom-skills"
             ),
             Some(TOKEN),
         )
+    }
+
+    fn assert_policy(config: &Config, channel_id: &str, privacy: &str, limit: u32) {
+        for mut body in [
+            serde_json::json!({"content": "test"}),
+            serde_json::json!({"content": "test", "privacy_memory": "stale", "bot_exchange_limit": -1}),
+        ] {
+            config.stamp_policy(channel_id, &mut body);
+            assert_eq!(body["privacy_memory"], privacy);
+            assert_eq!(body["bot_exchange_limit"], limit);
+            assert_eq!(body["content"], "test");
+        }
+    }
+
+    #[test]
+    fn policy_defaults_are_independent_and_compatible_with_old_configs() {
+        let old = load(BASE, Some(TOKEN)).unwrap();
+        assert_policy(&old, "8100", "public-only", 6);
+        let privacy = configure_guild("default_privacy_memory = 'friends'").unwrap();
+        assert_policy(&privacy, "8100", "friends", 6);
+        let limit = configure_guild("default_bot_exchange_limit = 0").unwrap();
+        assert_policy(&limit, "8100", "public-only", 0);
+    }
+
+    #[test]
+    fn policy_overrides_resolve_each_field_within_its_guild() {
+        let cfg = configure_guild(
+            "default_privacy_memory = 'friends'\n\
+             default_bot_exchange_limit = 4294967295\n\
+             privacy_memory = {'8100' = 'nothing'}\n\
+             bot_exchange_limit = {'8101' = 0}",
+        )
+        .unwrap();
+        assert_policy(&cfg, "8100", "nothing", u32::MAX);
+        assert_policy(&cfg, "8101", "friends", 0);
+        assert_policy(&cfg, "9100", "public-only", 6);
+
+        let cfg = configure_guild(
+            "privacy_memory = {'8100'='friends'}\nbot_exchange_limit = {'8100'=4294967295}",
+        )
+        .unwrap();
+        assert_policy(&cfg, "8100", "friends", u32::MAX);
+        assert_policy(&cfg, "8101", "public-only", 6);
+    }
+
+    #[test]
+    fn policy_rejects_invalid_modes_types_and_unrouted_channels() {
+        for value in [
+            "'everything'",
+            "'Friends'",
+            "'private phrase'",
+            "2",
+            "{friends={}}",
+            "['friends']",
+        ] {
+            for setting in [
+                format!("default_privacy_memory = {value}"),
+                format!("privacy_memory = {{'8100' = {value}}}"),
+            ] {
+                let error = configure_guild(&setting).unwrap_err();
+                assert!(!format!("{error:#?}").contains("private phrase"));
+            }
+        }
+        for value in ["-1", "4294967296", "1.5", "'6'", "false", "[]"] {
+            for setting in [
+                format!("default_bot_exchange_limit = {value}"),
+                format!("bot_exchange_limit = {{'8100' = {value}}}"),
+            ] {
+                assert!(configure_guild(&setting).is_err(), "{setting}");
+            }
+        }
+        for (key, value) in [("privacy_memory", "'friends'"), ("bot_exchange_limit", "6")] {
+            assert!(configure_guild(&format!("{key} = {value}")).is_err());
+            for channel in ["private phrase", "8199", "9100"] {
+                let setting = format!("{key} = {{'{channel}' = {value}}}");
+                let error = configure_guild(&setting).unwrap_err();
+                assert!(!format!("{error:#?}").contains(channel));
+            }
+        }
+    }
+
+    #[test]
+    fn example_config_loads_with_a_fixture_token() {
+        let example =
+            include_str!("../config.example.toml").replace("REPLACE_WITH_DISCORD_BOT_TOKEN", TOKEN);
+        let cfg = load(&example, None).unwrap();
+        assert_policy(&cfg, "8100", "public-only", 3);
+        assert_policy(&cfg, "8101", "nothing", 6);
     }
 
     #[test]

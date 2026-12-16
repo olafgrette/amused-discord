@@ -30,13 +30,21 @@ On a later live human message, the provider can attach up to four relevant notes
 
 ### Channel policy and migration
 
-Set these optional maps under the guild, before its `channels` table. Keys must name routes in the same guild.
+Set these optional keys under the guild, before its `channels` table. Map keys must name routes in the same guild.
 
 ```toml
 [guilds."8000"]
+default_privacy_memory = "public-only"
+default_bot_exchange_limit = 6
+privacy_memory = { "8101" = "nothing" }
+bot_exchange_limit = { "8100" = 0 }
 post_rate_limit_per_minute = { "8100" = 12 }
 agent_bot_ids = { "8100" = ["8301"] }
 ```
+
+Each channel or thread override takes precedence over the corresponding guild default. Old configs get `public-only` and six replies. Set `privacy_memory` to `public-only`, `nothing` or, for a trusted audience, `friends`. The [disclosure tiers](DESIGN.md#routes-and-privacy) limit what the agent may share even with owner approval. Use a nonnegative integer for `bot_exchange_limit`. The skill counts its own replies to bots since the last human turn. Zero disables that count limit. It does not admit peers or change the posting rate limit.
+
+The provider includes both values on live events, each `discord.list_channels` row and each `discord.read` history or conversation page. UUID receipt lookups retain their existing format. These are instructions for the agent. Keep separate trust boundaries for different audiences.
 
 The default cap is 30 posts per rolling 60 seconds per channel. A positive integer overrides it. Both posting commands share the same durable cap. Confirmed and uncertain writes count. A crash during a write can leave its slot reserved for one minute after recovery. A replay or definitive non-write uses no slot. A local `rate_limited` refusal is final for that UUID. Stop and check for a loop before attempting a later post.
 

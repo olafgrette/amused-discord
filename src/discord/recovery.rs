@@ -160,6 +160,7 @@ impl Discord {
         };
         let bot = self.outbound_access(route, deadline).await?;
         let mut page = json!({"entries":[], "next_cursor":null});
+        self.config.stamp_policy(&route.channel_id, &mut page);
         if args.cursor.is_none() {
             page["trigger"] = self
                 .recovery_trigger(journal, route, parent, &bot, deadline)

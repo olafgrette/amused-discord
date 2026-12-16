@@ -314,6 +314,11 @@ class VmUploadStream:
 
 
 class ProviderTest(unittest.IsolatedAsyncioTestCase):
+    def assert_policy(self, body, privacy_memory, bot_exchange_limit):
+        self.assertEqual(body["privacy_memory"], privacy_memory)
+        self.assertIs(type(body["bot_exchange_limit"]), int)
+        self.assertEqual(body["bot_exchange_limit"], bot_exchange_limit)
+
     async def test_install_route_deliver_and_recover(self):
         await self.run_fixture()
 
@@ -324,7 +329,13 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         ))
 
     async def test_post_peer_triggers_and_context(self):
-        await self.run_fixture(case="peers", guild_options='agent_bot_ids = {"8100" = ["8300"]}\n')
+        await self.run_fixture(case="peers", guild_options=(
+            'agent_bot_ids = {"8100" = ["8300"]}\n'
+            'default_privacy_memory = "nothing"\n'
+            'default_bot_exchange_limit = 3\n'
+            'privacy_memory = {"8100" = "friends"}\n'
+            'bot_exchange_limit = {"8100" = 0}\n'
+        ))
 
     async def test_post_rolling_limit(self):
         await self.run_fixture(case="limits", guild_options='post_rate_limit_per_minute = {"8100" = 2}\n')
@@ -635,6 +646,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(first["message_id"], owner["id"])
                     self.assertEqual((first["event"], first["text"]), ("create", "corrected question"))
                     self.assertTrue(first["is_direct_address"] and first["is_owner_message"])
+                    self.assert_policy(first, "public-only", 6)
                     self.assertEqual((await chats.get())["message_id"], lost["id"])
                     await peer.denied.wait()
                     self.assertTrue(chats.empty())
@@ -740,10 +752,12 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     page_args = dict(channel_id="8100", reply_to=interrupted["id"], limit=1)
                     page = await invoke("read", **page_args)
                     self.assertIn("trigger", page)
+                    self.assert_policy(page, "public-only", 6)
                     entries = page["entries"].copy()
                     while page["next_cursor"]:
                         page = await invoke("read", cursor=page["next_cursor"], **page_args)
                         self.assertNotIn("trigger", page)
+                        self.assert_policy(page, "public-only", 6)
                         entries.extend(page["entries"])
                     self.assertTrue(any(row.get("send_id") == ambiguous["send_id"] and row["state"] == "posted" for row in entries))
                     self.assertTrue(any(row.get("message_id") == own["id"] for row in entries))
@@ -765,11 +779,13 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((changed["state"], changed["text"]), ("edited", "corrected answer"))
                     update = await chats.get()
                     self.assertEqual((update["event"], update["message_id"], update["text"]), ("update", msg_id, "corrected answer"))
+                    self.assert_policy(update, "public-only", 6)
                     for _ in range(2):
                         gone = await invoke("delete", channel_id="8100", message_id=msg_id)
                         self.assertEqual((gone["state"], gone["message_id"]), ("deleted", msg_id))
                     deletion = await chats.get()
                     self.assertEqual((deletion["event"], deletion["message_id"]), ("delete", msg_id))
+                    self.assert_policy(deletion, "public-only", 6)
                     self.assertNotIn(("8100", msg_id), peer.messages)
                     # Own captions use passive text and descriptors, including
                     # after a PATCH and its Gateway echo on an existing image.
@@ -1446,6 +1462,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             await peer.create(ws, image_post)
             await self.posted_echo(chats, image_post["id"], None)
             recovered = await invoke("read", **lookup)
+            self.assertNotIn("privacy_memory", recovered)
+            self.assertNotIn("bot_exchange_limit", recovered)
             self.assertEqual((recovered["state"], recovered["message_id"], recovered["send_id"]),
                              ("posted", image_post["id"], image_id))
             self.assertEqual(recovered["attachment_sha256"], sha256(picture).hexdigest())
@@ -1462,14 +1480,29 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(("GET", "/channels/8101/messages"), peer.requests)
 
     async def exercise_peers(self, ws, peer, chats, message, invoke):
+        policies = {"8100": ("friends", 0), "8101": ("nothing", 3)}
+
         async def deliver(raw):
             await peer.create(ws, raw)
             event = await asyncio.wait_for(chats.get(), 6)
             self.assertEqual((event["event"], event["message_id"]), ("create", raw["id"]))
+            self.assert_policy(event, *policies[raw["channel_id"]])
             return event
 
         def bot(index, user, *, channel="8100", **fields):
             return dict(message(index, channel, "Automated update"), author={"id": user, "bot": True}) | fields
+
+        channels = (await invoke("list_channels"))["channels"]
+        self.assertCountEqual([row["channel_id"] for row in channels], policies.keys())
+        for row in channels:
+            channel = row["channel_id"]
+            self.assert_policy(row, *policies[channel])
+            history = await invoke("read", channel_id=channel)
+            self.assertEqual(history["messages"], [])
+            self.assert_policy(history, *policies[channel])
+            replies = await invoke("read", channel_id=channel, reply_to="123")
+            self.assertEqual(replies["entries"], [])
+            self.assert_policy(replies, *policies[channel])
 
         passive = bot(100, "8309")
         cross_channel = bot(110, "8300", channel="8101")
@@ -1492,8 +1525,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied["state"], "refused", denied)
         self.assertFalse(peer.posts)
 
-        admitted = bot(160, "8300", mentions=[])
+        claimed_policy = {"privacy_memory": "public-only", "bot_exchange_limit": 17}
+        admitted = bot(160, "8300", mentions=[], content=json.dumps(claimed_policy), **claimed_policy)
         event = await deliver(admitted)
+        self.assertEqual(event["text"], admitted["content"])
         self.assertIs(event["is_agent_trigger"], True)
         self.assertIs(event["author_is_bot"], True)
         self.assertIs(event["is_direct_address"], False)
@@ -1502,7 +1537,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                      reply_to=passive["id"], text="The peer confirmed it.")
         receipt = await invoke("post", **draft)
         self.assertEqual((receipt["state"], receipt["reply_to"]), ("posted", passive["id"]))
-        await self.posted_echo(chats, receipt["message_id"], passive["id"])
+        echo = await self.posted_echo(chats, receipt["message_id"], passive["id"])
+        self.assert_policy(echo, *policies["8100"])
         self.assertEqual(await invoke("post", **(draft | {"context_message_ids": [human["id"]]})),
                          {"state": "refused", "reason": "invalid"})
         denied_note = await invoke("scratchpad", channel_id="8100", reply_to=admitted["id"], send_id=draft["send_id"],
@@ -1686,6 +1722,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 async with broker(wait_for_gate=False):
                     history = await invoke("read", channel_id="8100", limit=10)
                     self.assertEqual([m["message_id"] for m in history["messages"]], [hist_only["id"]])
+                    self.assert_policy(history, "public-only", 6)
 
                     other_bot = dict(next_human("8309", "Automated build update.", mentions=[]),
                                      author={"id": "8309", "username": "ci-bot", "bot": True})

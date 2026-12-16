@@ -5,6 +5,12 @@ muse_skills_dir = "workspace/custom-skills"
 private_phrases = []
 
 [guilds."8000"]
+# Guild defaults apply independently. Privacy modes are "public-only", "friends", and "nothing".
+default_privacy_memory = "public-only"
+default_bot_exchange_limit = 6 # 0 removes the bot exchange cap only
+# Each override applies to one routed channel.
+privacy_memory = { "8101" = "nothing" }
+bot_exchange_limit = { "8100" = 3 }
 # Each channel allows 30 posts per rolling minute by default.
 # post_rate_limit_per_minute = { "8100" = 2 }
 # Peer bots can trigger replies only in channels that list their Discord user ID.
