@@ -72,6 +72,14 @@ Copy the [example configuration](config.example.toml) to `/etc/amused-discord/co
 
 Use the AMuseD operator account with `vm.upload`, `vm.download`, `chat.image`, and `chat.send_text`. Grant that UID the `discord` namespace in `/etc/amused/providers.json`. Set `muse_skills_dir` to Muse’s custom skill directory relative to this gadget’s VM file root. Use a VM whose files and tools are appropriate for everyone who can post in the channel. Stop the previous watcher before enabling live delivery. Run one instance per bot.
 
+**Give each instance sharing a VM a distinct skill name.** The provider overwrites `<muse_skills_dir>/<skill_name>/SKILL.md` on startup and reconnect. Existing configs default to `amused-discord`. For a second instance, set this top-level key before the first guild table.
+
+```toml
+skill_name = "discord-bridge-2"
+```
+
+Use 1–64 lowercase ASCII letters or digits with single hyphens between groups. The example installs `discord-bridge-2/SKILL.md` under the configured directory. The installed name and event header both use `discord-bridge-2`. Command names and media paths stay the same. A rename leaves the previous file in place because another instance may own it.
+
 ```sh
 cargo build --locked
 target/debug/amused-discord --config /etc/amused-discord/config.toml --state-dir ./discord-state

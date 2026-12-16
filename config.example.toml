@@ -2,6 +2,8 @@
 bot_token = "REPLACE_WITH_DISCORD_BOT_TOKEN"
 owner_user_id = "8300"
 muse_skills_dir = "workspace/custom-skills"
+# Defaults to "amused-discord". Give each bridge on a shared VM a separate skill name.
+# skill_name = "discord-bridge-2"
 private_phrases = []
 
 [guilds."8000"]

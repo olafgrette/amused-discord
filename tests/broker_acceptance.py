@@ -322,6 +322,11 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_install_route_deliver_and_recover(self):
         await self.run_fixture()
 
+    async def test_custom_skill_on_broker_reconnect(self):
+        for name, yaml_name in (("amused-discord-sandbox", "amused-discord-sandbox"), ("123", "'123'")):
+            with self.subTest(name=name):
+                await self.run_fixture(case="custom_skill", skill_name=name, yaml_name=yaml_name)
+
     async def test_post_without_citations_and_recover(self):
         await self.run_fixture(case="post", guild_options=(
             'proactive_channels = ["8101"]\n'
@@ -349,7 +354,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_contextual_send_and_followups(self):
         await self.run_fixture(case="contextual")
 
-    async def run_fixture(self, *, case=None, guild_options=""):
+    async def run_fixture(self, *, case=None, guild_options="", skill_name=None, yaml_name=None):
         binary = await asyncio.to_thread(test_binary)
         # A single pinned SDK connection supports 32 chat subscriptions.
         channels = map(str, range(8100, 8133)) if case == "activity" else ()
@@ -364,19 +369,30 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 (root / "config.toml").write_text(
                     'bot_token = "offline.fixture"\nowner_user_id = "8300"\n'
                     'muse_skills_dir = "workspace/custom-skills"\nprivate_phrases = ["private-fixture", "create"]\n'
+                    + (f'skill_name = "{skill_name}"\n' if skill_name is not None else "")
                     + '[guilds."8000"]\n' + guild_options + '[guilds."8000".channels]\n' +
                     "".join(f'"{c}" = "{s}"\n' for c, s in peer.sessions.items())
                 )
                 env = dict(os.environ, DISCORD_TEST_ROOT=tmp,
                            DISCORD_TEST_HTTP_PORT=str(rest.sockets[0].getsockname()[1]),
                            DISCORD_TEST_WS=f"ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}")
-                await self.exercise(binary, env, root, peer, case)
+                await self.exercise(binary, env, root, peer, case, skill_name or "amused-discord", yaml_name)
 
-    async def exercise(self, binary, env, root, peer, case):
+    async def exercise(self, binary, env, root, peer, case, skill_name, yaml_name):
         host = Host(root)
         shell = ShellCommands(host.providers)
         api = OperatorAPI(host)
+        skill_path = f"workspace/custom-skills/{skill_name}/SKILL.md"
+        delivery_header = f"Discord event. Use the {skill_name} skill."
+        expected_skill = (ROOT / "skills/amused-discord/SKILL.md").read_bytes()
+        for original, rendered in (
+            (b"---\nname: amused-discord\n", f"---\nname: {yaml_name or skill_name}\n".encode()),
+            (b"`Discord event. Use the amused-discord skill.`", f"`{delivery_header}`".encode()),
+        ):
+            self.assertIn(original, expected_skill)
+            expected_skill = expected_skill.replace(original, rendered)
         uploads = asyncio.Queue()
+        release_upload = asyncio.Event()
         chats = asyncio.Queue()
         subscriptions = {session: asyncio.Queue() for session in peer.sessions.values()}
         subscription_attempts = set()
@@ -414,11 +430,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             withdrawn.set()
 
         async def store_vm_file(path, data):
-            if path == "workspace/custom-skills/amused-discord/SKILL.md":
-                self.assertEqual(data, (ROOT / "skills/amused-discord/SKILL.md").read_bytes())
-                release = asyncio.Event()
-                await uploads.put(release)
-                await release.wait()
+            if path.startswith("workspace/custom-skills/"):
+                await uploads.put((path, data))
+                await release_upload.wait()
                 return
             target = (vm_root / path).resolve()
             self.assertTrue(target.is_relative_to(vm_root / "workspace/amused-discord/inbox"))
@@ -476,7 +490,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
 
             async def send_chat(self, text, session_id, **kwargs):
                 header, raw = text.split("\n", 1)
-                assert header == "Discord event. Use the amused-discord skill."
+                assert header == delivery_header, header
                 msg = json.loads(raw)
                 assert session_id == peer.sessions[msg["channel_id"]]
                 await chats.put(msg)
@@ -513,12 +527,15 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             nonlocal acknowledged
             acknowledged = False
             gate_checked.clear()
+            release_upload.clear()
             async with serve_local(root / "control.sock", status,
                                    api=api, operator_uid=os.getuid(),
                                    provider_grants={os.getuid(): {"discord"}}):
-                release = await uploads.get()
+                path, data = await uploads.get()
                 self.assertFalse(host.providers.commands())
-                release.set()
+                release_upload.set()
+                self.assertEqual(path, skill_path)
+                self.assertEqual(data, expected_skill)
                 while not host.providers.commands():
                     await asyncio.sleep(0.01)
                 self.assertEqual(set(host.providers.commands()), COMMANDS)
@@ -556,6 +573,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     yield
                 finally:
                     shell.session = shell.catalog = None
+            if not uploads.empty():
+                self.fail(f"Unexpected additional skill upload to {uploads.get_nowait()[0]}")
 
         async def invoke(name, **args):
             result = await asyncio.to_thread(shell.run, "discord." + name, args, 8000)
@@ -588,6 +607,14 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
         with (patch.object(api, "session", return_value=Muse()),
               patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
+            if case == "custom_skill":
+                async with process() as (ws, _):
+                    for index in (500, 501):
+                        mark = message(index, "8101", "Check the installed skill.")
+                        await peer.create(ws, mark)
+                        async with broker():
+                            self.assertEqual((await asyncio.wait_for(chats.get(), 6))["message_id"], mark["id"])
+                return
             if case == "activity":
                 async with process() as (ws, _):
                     await self.exercise_channel_activity(peer, broker, subscriptions, shell, unregistered_seen)

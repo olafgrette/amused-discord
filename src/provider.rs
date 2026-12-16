@@ -1,7 +1,8 @@
 mod activity;
+mod skill;
 
 use crate::{
-    config::{Config, Route, SKILL_FILE},
+    config::{Config, Route},
     discord::{
         DeliveryView, Discord,
         scratchpad::{eligible_trigger, participants},
@@ -19,6 +20,7 @@ use amused_sdk::{
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::try_join_all;
 use serde_json::{Value, json};
+use skill::Skill;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -33,7 +35,6 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-const SKILL: &[u8] = include_bytes!("../skills/amused-discord/SKILL.md");
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
 const MAX_DELIVERIES: usize = 8;
 
@@ -313,13 +314,15 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
             bail!("AMuseD denied {op}");
         }
     }
-    let skill_path = format!("{}/{SKILL_FILE}", bridge.config.muse_skills_dir);
+    let skill_path = bridge.config.skill_path();
+    let mut bytes = bridge.skill.markdown.as_bytes();
+    let expected = bytes.len() as u64;
     let params = TransferOpenParams::VmUploadOverwrite {
-        vm_path: skill_path.to_owned(),
-        expected_bytes: Some(SKILL.len() as u64),
+        vm_path: skill_path.clone(),
+        expected_bytes: Some(expected),
     };
     let receipt = client
-        .upload_from(params, &mut &SKILL[..], Duration::from_secs(30))
+        .upload_from(params, &mut bytes, Duration::from_secs(30))
         .await
         .map_err(|err| match err {
             TransferError::Rejected(rpc) => {
@@ -328,7 +331,7 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
             TransferError::OutcomeUnknown(_) => anyhow!("AMuseD skill upload acknowledgement lost"),
             _ => anyhow!("AMuseD did not confirm the skill upload"),
         })?;
-    if receipt.bytes != SKILL.len() as u64
+    if receipt.bytes != expected
         || receipt.result.get("vm_path").and_then(Value::as_str) != Some(skill_path.as_str())
     {
         bail!("AMuseD returned an inconsistent skill receipt");
@@ -346,8 +349,6 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
         never = activity::watch(socket, &bridge.config, &bridge.discord, &client) => match never {},
     }
 }
-
-const HEADER: &str = "Discord event. Use the amused-discord skill.";
 
 fn attach_notes(body: &mut Value, notes: Vec<Note>) {
     let Some(trigger_id) = body["message_id"]
@@ -522,6 +523,7 @@ impl Drop for Claim<'_> {
 
 struct Bridge {
     config: Arc<Config>,
+    skill: Skill,
     discord: Arc<Discord>,
     journal: Arc<Journal>,
 }
@@ -672,7 +674,7 @@ impl Bridge {
                     Err(_) => eprintln!("Could not confirm notes for channel {}", route.channel_id),
                 }
             }
-            let text = format!("{HEADER}\n{body}");
+            let text = format!("{}\n{body}", self.skill.header);
             match send_envelope(client, &session, &text, image).await {
                 Ok(message_id) => {
                     claim.accept(&message_id)?;
@@ -789,6 +791,7 @@ impl Bridge {
 pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result<()> {
     crate::media::check_runtime().await?;
     let bridge = Bridge {
+        skill: Skill::new(&config.skill_name)?,
         discord: Arc::new(Discord::new(config.clone())?),
         journal: Arc::new(Journal::open(state_dir)?),
         config: config.clone(),
@@ -830,6 +833,7 @@ mod tests {
         let endpoint = std::env::var("DISCORD_TEST_WS").unwrap();
         let config = Arc::new(Config::load(&root.join("config.toml"), None).unwrap());
         let bridge = Bridge {
+            skill: Skill::new(&config.skill_name).unwrap(),
             config: config.clone(),
             discord: Arc::new(Discord::loopback(config.clone(), port)),
             journal: Arc::new(Journal::open(&root.join("state")).unwrap()),

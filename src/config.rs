@@ -13,7 +13,9 @@ use uuid::Uuid;
 mod private_links;
 use private_links::private_targets;
 
+/// Relative path for the default name. Use `Config::skill_path` for a running instance.
 pub const SKILL_FILE: &str = "amused-discord/SKILL.md";
+pub(crate) const DEFAULT_SKILL_NAME: &str = "amused-discord";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -31,6 +33,7 @@ pub struct Config {
     pub routes: BTreeMap<String, Route>,
     pub owner_user_id: String,
     pub muse_skills_dir: String,
+    pub skill_name: String,
     post_rate_limits: BTreeMap<String, NonZeroU32>,
     agent_bot_ids: BTreeMap<String, BTreeSet<String>>,
     channel_policies: BTreeMap<String, ChannelPolicy>,
@@ -52,6 +55,7 @@ struct FileConfig {
     bot_token: Option<String>,
     owner_user_id: String,
     muse_skills_dir: String,
+    skill_name: Option<String>,
     #[serde(default)]
     private_phrases: Vec<String>,
     guilds: BTreeMap<String, Guild>,
@@ -82,6 +86,20 @@ pub fn valid_id(s: &str) -> bool {
     s.starts_with(|c: char| matches!(c, '1'..='9')) && s.parse::<u64>().is_ok()
 }
 
+fn valid_skill_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+fn skill_path(skills_dir: &str, skill_name: &str) -> String {
+    format!("{skills_dir}/{skill_name}/SKILL.md")
+}
+
 pub(crate) fn valid_vm_path(path: &str) -> bool {
     path.len() <= 4096
         && !path.trim().is_empty()
@@ -106,10 +124,15 @@ impl Config {
                 None => anyhow!("invalid TOML configuration or schema"),
             })?;
         ensure!(valid_id(&raw.owner_user_id), "invalid owner_user_id");
+        let skill_name = raw.skill_name.unwrap_or_else(|| DEFAULT_SKILL_NAME.into());
+        ensure!(
+            valid_skill_name(&skill_name),
+            "skill_name must match [a-z0-9]+(-[a-z0-9]+)* and be at most 64 bytes"
+        );
         let skills_dir = &raw.muse_skills_dir;
         ensure!(
-            !skills_dir.trim().is_empty() && valid_vm_path(&format!("{skills_dir}/{SKILL_FILE}")),
-            "muse_skills_dir must form a printable relative VM path within 4096 bytes"
+            !skills_dir.trim().is_empty() && valid_vm_path(&skill_path(skills_dir, &skill_name)),
+            "muse_skills_dir and skill_name must form a printable relative VM path within 4096 bytes"
         );
         ensure!(
             raw.private_phrases.iter().all(|phrase| !phrase.is_empty()),
@@ -218,6 +241,7 @@ impl Config {
             channel_policies,
             owner_user_id: raw.owner_user_id,
             muse_skills_dir: raw.muse_skills_dir,
+            skill_name,
             bot_token,
             private_phrases: raw.private_phrases,
         })
@@ -225,6 +249,10 @@ impl Config {
 
     pub fn token(&self) -> &str {
         &self.bot_token
+    }
+
+    pub fn skill_path(&self) -> String {
+        skill_path(&self.muse_skills_dir, &self.skill_name)
     }
 
     pub fn post_rate_limit_per_minute(&self, channel_id: &str) -> u32 {
@@ -715,6 +743,11 @@ muse_skills_dir = "workspace/custom-skills"
         assert_eq!(config.token(), TOKEN);
         assert_eq!(config.owner_user_id, "8300");
         assert_eq!(config.muse_skills_dir, "workspace/custom-skills");
+        assert_eq!(config.skill_name, "amused-discord");
+        assert_eq!(
+            config.skill_path(),
+            format!("workspace/custom-skills/{SKILL_FILE}")
+        );
         assert_eq!(config.routes.len(), 2);
         let route = &config.routes["8100"];
         assert_eq!(route.channel_id, "8100");
@@ -777,6 +810,80 @@ muse_skills_dir = "workspace/custom-skills"
     }
 
     #[test]
+    fn custom_skill_names_select_the_skill_file() {
+        for name in ["0", "channel-2-bot", &"a".repeat(64)] {
+            let source = format!("skill_name = '{name}'\n{BASE}");
+            let config = load(&source, Some(TOKEN)).unwrap();
+            assert_eq!(config.skill_name, name);
+            assert_eq!(
+                config.skill_path(),
+                format!("workspace/custom-skills/{name}/SKILL.md")
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_skill_names_are_rejected_without_echoing_configuration() {
+        for name in [
+            "",
+            "-",
+            "-bot",
+            "bot-",
+            "a--b",
+            "../escape",
+            "a/b",
+            r"a\b",
+            ".",
+            "..",
+            "A",
+            "a_b",
+            "a.b",
+            "é",
+            "１",
+            " bot",
+            "bot ",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            &"a".repeat(65),
+        ] {
+            let value = toml::Value::String(name.into());
+            let source = format!("skill_name = {value}\n{BASE}");
+            let error = load(&source, Some(TOKEN)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "skill_name must match [a-z0-9]+(-[a-z0-9]+)* and be at most 64 bytes",
+                "{name:?}"
+            );
+        }
+        for value in ["17", "false", "[]", "{ key = 'private phrase' }"] {
+            let source = format!("skill_name = {value}\n{BASE}");
+            let error = load(&source, Some(TOKEN)).unwrap_err();
+            assert!(error.to_string().starts_with("invalid TOML configuration"));
+            assert!(!format!("{error:#}").contains("private phrase"));
+        }
+    }
+
+    #[test]
+    fn skill_path_limit_includes_the_configured_name() {
+        for name in [DEFAULT_SKILL_NAME, "x", &"x".repeat(64)] {
+            let suffix = format!("/{name}/SKILL.md");
+            let prefix = "x".repeat(4095 - suffix.len());
+            let source = format!("skill_name = '{name}'\n{BASE}");
+            let at_limit = source.replace("workspace/custom-skills", &format!("{prefix}x"));
+            let config = load(&at_limit, Some(TOKEN)).unwrap();
+            assert_eq!(config.skill_path().len(), 4096);
+            let over_limit = source.replace("workspace/custom-skills", &format!("{prefix}é"));
+            let error = load(&over_limit, Some(TOKEN)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "muse_skills_dir and skill_name must form a printable relative VM path within 4096 bytes"
+            );
+        }
+    }
+
+    #[test]
     fn strict_schema_ids_paths_and_uniqueness() {
         for id in [
             "0",
@@ -806,18 +913,9 @@ muse_skills_dir = "workspace/custom-skills"
             "https://elsewhere",
             "dir/\u{200b}hidden",
             "dir/\\\"quoted",
-            &"x".repeat(4096 - SKILL_FILE.len()),
         ] {
             assert!(load(&BASE.replace("workspace/custom-skills", path), Some(TOKEN)).is_err());
         }
-        let longest_dir = "x".repeat(4096 - 1 - SKILL_FILE.len());
-        assert!(
-            load(
-                &BASE.replace("workspace/custom-skills", &longest_dir),
-                Some(TOKEN)
-            )
-            .is_ok()
-        );
         for bad in [
             BASE.replace("8000", "bad"),
             BASE.replace("8100", "0"),
