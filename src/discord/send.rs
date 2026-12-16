@@ -6,7 +6,7 @@ use super::{
 };
 use crate::config::valid_vm_path;
 use crate::intake::author_revision_in_guild;
-use crate::journal::Journal;
+use crate::journal::{ExpectedFile, Journal, MAX_CONTEXT, StagedUpload};
 use crate::media::{ImageError, PreparedImage};
 use crate::vm_source::{InvalidImageSource, VmSource};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,6 +14,7 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
@@ -32,8 +33,10 @@ type SendResult<T> = std::result::Result<T, Value>;
 #[serde(deny_unknown_fields)]
 struct SendArgs<'a> {
     channel_id: &'a str,
-    reply_to: &'a str,
+    reply_to: Option<&'a str>,
     send_id: &'a str,
+    #[serde(borrow)]
+    context_message_ids: Option<Vec<&'a str>>,
     #[serde(default)]
     text: &'a str,
     #[serde(borrow)]
@@ -57,18 +60,99 @@ impl Source<'_> {
     }
 }
 
+/// The visible Discord parent is optional. Every draft cites recent human
+/// messages in ascending ID order, including that parent when present.
+struct Draft<'a> {
+    parent: Option<&'a str>,
+    context: Vec<&'a str>,
+    text: &'a str,
+    image: Option<Source<'a>>,
+}
+
+impl<'a> Draft<'a> {
+    fn parse(args: SendArgs<'a>) -> Option<Self> {
+        let parent = args.reply_to;
+        if parent.is_some_and(|p| !valid_id(p)) {
+            return None;
+        }
+        let mut context = match args.context_message_ids {
+            Some(ids) => ids,
+            None => vec![parent?],
+        };
+        if context.is_empty()
+            || context.len() > MAX_CONTEXT
+            || !context.iter().all(|id| valid_id(id))
+        {
+            return None;
+        }
+        context.sort_unstable_by_key(|id| id.parse::<u64>().expect("checked Discord ID"));
+        // valid_id excludes leading zeros, so equal IDs are equal strings.
+        if context.windows(2).any(|pair| pair[0] == pair[1])
+            || parent.is_some_and(|p| !context.contains(&p))
+        {
+            return None;
+        }
+        let outbox = parent.unwrap_or_else(|| context.last().expect("nonempty context"));
+        if (args.source.is_none() && args.text.trim().is_empty())
+            || args.text.chars().count() > 2000
+            || args
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.in_scope(args.channel_id, outbox))
+        {
+            return None;
+        }
+        Some(Self {
+            parent,
+            context,
+            text: args.text,
+            image: args.source,
+        })
+    }
+
+    fn digest(&self, route: &Route) -> String {
+        let mut digest = Sha256::new();
+        let session = route.session_id.to_string();
+        let channel = &route.channel_id;
+        // A direct reply citing only its parent must replay older reservations.
+        match self.parent.filter(|_| self.context.len() == 1) {
+            Some(parent) => serde_json::to_writer(
+                &mut digest,
+                &(&route.guild_id, channel, &session, parent, self.text),
+            ),
+            None => serde_json::to_writer(
+                &mut digest,
+                &(
+                    &route.guild_id,
+                    channel,
+                    &session,
+                    "context",
+                    self.parent,
+                    &self.context,
+                    self.text,
+                ),
+            ),
+        }
+        .expect("serializing text arguments into a digest");
+        if let Some(source) = &self.image {
+            serde_json::to_writer(&mut digest, source.vm_path)
+                .expect("serializing the source path into a digest");
+        }
+        format!("{:x}", digest.finalize())
+    }
+}
+
 struct StagedImage {
     image: PreparedImage,
-    filename: &'static str,
-    sha256: [u8; 32],
-    revision: String,
+    upload: StagedUpload,
+    revisions: Vec<String>,
     _permit: SemaphorePermit<'static>,
 }
 
 impl StagedImage {
     fn multipart(&self, payload: &Value) -> SendResult<Form> {
         let file = Part::bytes(self.image.bytes.clone())
-            .file_name(self.filename)
+            .file_name(self.upload.file.filename.clone())
             .mime_str(self.image.mime)
             .map_err(|_| Failure::Unavailable.response())?;
         let json = Part::text(payload.to_string())
@@ -80,15 +164,8 @@ impl StagedImage {
     }
 
     fn confirmed_by(&self, raw: &Value) -> bool {
-        let Some([file]) = raw["attachments"].as_array().map(Vec::as_slice) else {
-            return false;
-        };
-        file["id"].as_str().is_some_and(valid_id)
-            && file["filename"] == self.filename
-            && file["size"].as_u64() == Some(self.image.bytes.len() as u64)
-            && (file["content_type"].is_null() || file["content_type"] == self.image.mime)
-            && (file["width"].is_null() || file["width"] == self.image.width)
-            && (file["height"].is_null() || file["height"] == self.image.height)
+        matches!(raw["attachments"].as_array().map(Vec::as_slice),
+            Some([file]) if self.upload.file.proven_by(file))
     }
 }
 
@@ -149,12 +226,15 @@ impl Attempt<'_> {
         }
     }
 
-    fn changed(&self, parent: &str) -> Value {
-        match self.journal.target_state(self.route, parent, now_seconds()) {
-            Ok("active") => refused("stale"),
-            Ok(state) => refused(state),
-            Err(error) => unavailable(error),
+    fn changed(&self, sources: &[&str]) -> Value {
+        for source in sources {
+            match self.journal.target_state(self.route, source, now_seconds()) {
+                Ok("active") => (),
+                Ok(state) => return refused(state),
+                Err(error) => return unavailable(error),
+            }
         }
+        refused("stale")
     }
 
     fn rejected_dispatch(&mut self) -> SendResult<()> {
@@ -231,11 +311,12 @@ impl Attempt<'_> {
 
     fn record(&self, raw: &Value, parent: Option<&str>, body: &Value) -> SendResult<()> {
         self.journal
-            .record_post(
+            .record_post_with_files(
                 self.route,
                 &author_revision_in_guild(raw, parent, Some(&self.route.guild_id)),
                 body,
                 Some(&self.send_id),
+                raw.get("attachments"),
                 now_seconds(),
             )
             .map_err(unavailable)?;
@@ -305,7 +386,10 @@ impl Discord {
         deadline: Instant,
         vm: Option<&dyn VmSource>,
     ) -> Value {
-        if args.get("source").is_some_and(Value::is_null) {
+        if ["source", "reply_to", "context_message_ids"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(Value::is_null))
+        {
             return Failure::Invalid.response();
         }
         let Ok(args) = SendArgs::deserialize(args) else {
@@ -318,16 +402,9 @@ impl Discord {
         let Ok(uuid) = Uuid::parse_str(args.send_id) else {
             return Failure::Invalid.response();
         };
-        if !valid_id(args.reply_to)
-            || (args.source.is_none() && args.text.trim().is_empty())
-            || args.text.chars().count() > 2000
-            || args
-                .source
-                .as_ref()
-                .is_some_and(|s| !s.in_scope(args.channel_id, args.reply_to))
-        {
+        let Some(draft) = Draft::parse(args) else {
             return Failure::Invalid.response();
-        }
+        };
         let access = match self.channel_access(route, deadline).await {
             Ok(access) => access,
             Err(error) => return error.response(),
@@ -335,26 +412,15 @@ impl Discord {
         if Instant::now() >= deadline {
             return Failure::Unavailable.response();
         }
-        let mut digest = Sha256::new();
-        serde_json::to_writer(
-            &mut digest,
-            &(
-                &route.guild_id,
-                args.channel_id,
-                route.session_id.to_string(),
-                args.reply_to,
-                args.text,
-            ),
-        )
-        .expect("serializing text arguments into a digest");
-        // Preserve reservations written by text-only versions of the provider.
-        if let Some(source) = &args.source {
-            serde_json::to_writer(&mut digest, source.vm_path)
-                .expect("serializing the source path into a digest");
-        }
-        let digest = format!("{:x}", digest.finalize());
         let send_id = uuid.to_string();
-        match journal.reserve_send(route, args.reply_to, &send_id, &digest, now_seconds()) {
+        match journal.reserve_context_send(
+            route,
+            draft.parent,
+            &draft.context,
+            &send_id,
+            &draft.digest(route),
+            now_seconds(),
+        ) {
             Ok(Some(outcome)) => return outcome,
             Ok(None) => (),
             Err(error) => return unavailable(error),
@@ -368,11 +434,11 @@ impl Discord {
         };
         // An earlier post remains a confirmed post after a filter change. Its
         // receipt is filtered by the command dispatcher under the current policy.
-        if !self.config.outgoing_allowed(args.text) {
+        if !self.config.outgoing_allowed(draft.text) {
             return attempt.finish(Failure::Filtered.response());
         }
         let nonce = URL_SAFE_NO_PAD.encode(uuid.as_bytes());
-        let run = self.post_reply(&mut attempt, &args, &nonce, access, deadline, vm);
+        let run = self.post_reply(&mut attempt, &draft, &nonce, access, deadline, vm);
         let result = timeout_at(deadline, run).await;
         attempt.settle(result)
     }
@@ -380,29 +446,36 @@ impl Discord {
     async fn post_reply(
         &self,
         attempt: &mut Attempt<'_>,
-        args: &SendArgs<'_>,
+        draft: &Draft<'_>,
         nonce: &str,
         mut access: ChannelAccess,
         deadline: Instant,
         vm: Option<&dyn VmSource>,
     ) -> SendResult<()> {
         let route = attempt.route;
+        let sources = &draft.context;
         let path = format!("/channels/{}/messages", route.channel_id);
         let url = format!("{}{path}", self.base);
-        let payload = json!({
-            "content":args.text, "nonce": nonce, "enforce_nonce":true,
-            "message_reference": {"type":0, "channel_id":route.channel_id, "message_id":args.reply_to, "fail_if_not_exists":true},
-            "allowed_mentions":{"parse":[], "replied_user":false}, "flags":SUPPRESS_NOTIFICATIONS
+        let mut payload = json!({
+            "content":draft.text, "nonce": nonce, "enforce_nonce":true,
+            "allowed_mentions":{"parse":[]}, "flags":SUPPRESS_NOTIFICATIONS
         });
-        let staged = if let Some(source) = &args.source {
+        // Only a visible parent becomes a Discord reference. Other cited
+        // sources authorize the post without appearing in it.
+        if let Some(parent) = draft.parent {
+            payload["message_reference"] = json!({"type":0, "channel_id":route.channel_id,
+                "message_id":parent, "fail_if_not_exists":true});
+            payload["allowed_mentions"]["replied_user"] = false.into();
+        }
+        let staged = if let Some(source) = &draft.image {
             access.require_write()?;
             let vm = vm.ok_or_else(|| Failure::Unavailable.response())?;
             let permit = IMAGE_STAGING
                 .acquire()
                 .await
                 .expect("open staging semaphore");
-            let revision = self
-                .fresh_trigger(attempt.journal, route, args.reply_to, &access.bot, deadline)
+            let revisions = self
+                .fresh_context(attempt.journal, route, sources, &access.bot, deadline)
                 .await?;
             let bytes = vm.read(source.vm_path, deadline).await.map_err(|error| {
                 if error.is::<InvalidImageSource>() {
@@ -422,16 +495,27 @@ impl Discord {
                 "image/jpeg" => "image.jpg",
                 _ => return Err(Failure::Invalid.response()),
             };
-            let sha256 = Sha256::digest(&image.bytes).into();
+            let upload = StagedUpload {
+                sha256: Sha256::digest(&image.bytes).into(),
+                file: ExpectedFile {
+                    filename: filename.into(),
+                    content_type: image.mime.into(),
+                    size: image.bytes.len() as u64,
+                    width: image.width,
+                    height: image.height,
+                },
+            };
             access = self
                 .channel_access(route, deadline)
                 .await
                 .map_err(|e| e.response())?;
             Some(StagedImage {
                 image,
-                filename,
-                sha256,
-                revision,
+                upload,
+                revisions: revisions
+                    .into_iter()
+                    .map(|(_, revision)| revision)
+                    .collect(),
                 _permit: permit,
             })
         } else {
@@ -439,10 +523,13 @@ impl Discord {
         };
         loop {
             access.require_write()?;
-            let revision = self
-                .fresh_trigger(attempt.journal, route, args.reply_to, &access.bot, deadline)
+            let revisions = self
+                .fresh_context(attempt.journal, route, sources, &access.bot, deadline)
                 .await?;
-            if staged.as_ref().is_some_and(|s| s.revision != revision) {
+            if staged
+                .as_ref()
+                .is_some_and(|s| !s.revisions.iter().eq(revisions.iter().map(|(_, r)| r)))
+            {
                 return Err(refused("stale"));
             }
             let request = self.client.post(&url);
@@ -455,17 +542,16 @@ impl Discord {
             }
             if !attempt
                 .journal
-                .start_post(
+                .start_context_post(
                     route,
-                    args.reply_to,
                     &attempt.send_id,
-                    &revision,
-                    staged.as_ref().map(|s| &s.sha256),
+                    &revisions,
+                    staged.as_ref().map(|s| &s.upload),
                     now_seconds(),
                 )
                 .map_err(unavailable)?
             {
-                return Err(attempt.changed(args.reply_to));
+                return Err(attempt.changed(sources));
             }
             let Some(raw) = attempt.post(request, deadline, None).await? else {
                 access = self
@@ -474,11 +560,17 @@ impl Discord {
                     .map_err(|e| e.response())?;
                 continue;
             };
-            if staged.as_ref().is_some_and(|s| !s.confirmed_by(&raw)) {
+            let confirmed = match &staged {
+                Some(staged) => staged.confirmed_by(&raw),
+                None => raw
+                    .get("attachments")
+                    .is_none_or(|files| files.as_array().is_some_and(Vec::is_empty)),
+            };
+            if !confirmed {
                 return Err(Failure::Unavailable.response());
             }
             let body = self
-                .confirm_post(&raw, route, &access.bot, Some(args.reply_to), nonce)
+                .confirm_post(&raw, route, &access.bot, draft.parent, nonce)
                 .ok_or_else(|| Failure::Unavailable.response())?;
             if staged.is_some()
                 && body["truncated_fields"].as_array().is_some_and(|fields| {
@@ -489,7 +581,7 @@ impl Discord {
             {
                 return Err(Failure::Unavailable.response());
             }
-            return attempt.record(&raw, Some(args.reply_to), &body);
+            return attempt.record(&raw, draft.parent, &body);
         }
     }
 
@@ -504,28 +596,85 @@ impl Discord {
             .require_write()
     }
 
-    async fn fresh_trigger(
+    /// Verify every cited source and the activity after the oldest one.
+    /// Returns each source's current revision in `sources` order.
+    async fn fresh_context<'c>(
         &self,
         journal: &Journal,
         route: &Route,
-        parent: &str,
+        sources: &[&'c str],
         bot: &str,
         deadline: Instant,
-    ) -> SendResult<String> {
-        let state = journal
-            .target_state(route, parent, now_seconds())
-            .map_err(unavailable)?;
-        if state != "active" {
-            return Err(refused(state));
+    ) -> SendResult<Vec<(&'c str, String)>> {
+        for source in sources {
+            let state = journal
+                .target_state(route, source, now_seconds())
+                .map_err(unavailable)?;
+            if state != "active" {
+                return Err(refused(state));
+            }
         }
+        let oldest = *sources.first().ok_or_else(|| Failure::Invalid.response())?;
         let raw = self
-            .get_message(route, parent, deadline)
+            .get_message(route, oldest, deadline)
             .await
             .map_err(|e| match e {
                 Failure::Missing => refused("deleted"),
                 other => other.response(),
             })?;
-        if raw["id"] != parent || !in_route(&raw, route) {
+        let mut cited = HashMap::new();
+        let mut revisions = Vec::with_capacity(sources.len());
+        let (author, revision) = self.verified_source(journal, route, oldest, &raw, bot)?;
+        cited.insert(oldest, author);
+        revisions.push((oldest, revision));
+        let path = format!("/channels/{}/messages", route.channel_id);
+        let history = self
+            .get(
+                &format!("{path}?after={oldest}&limit={}", MAX_SUBSEQUENT + 1),
+                deadline,
+            )
+            .await
+            .map_err(|e| e.response())?;
+        let rows = subsequent_rows(&history, route, oldest)?;
+        // A complete window after the oldest source contains every newer
+        // source. One that is absent no longer exists in this channel.
+        for &source in &sources[1..] {
+            let raw = rows
+                .iter()
+                .find(|row| row["id"] == source)
+                .ok_or_else(|| refused("deleted"))?;
+            let (author, revision) = self.verified_source(journal, route, source, raw, bot)?;
+            cited.insert(source, author);
+            revisions.push((source, revision));
+        }
+        // Muse's earlier confirmed parts of this conversation. A reply to one
+        // of them is new input even when its author is not cited.
+        let mut targets: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| reference_target(row, route).flatten())
+            .filter(|target| !cited.contains_key(target))
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let parts = journal
+            .conversation_posts(route, bot, &targets, sources)
+            .map_err(unavailable)?;
+        let parts: HashSet<&str> = parts.iter().map(String::as_str).collect();
+        self.check_activity(&rows, route, &cited, &parts, bot)?;
+        Ok(revisions)
+    }
+
+    /// One cited message must still be the admitted live human create.
+    /// Returns its author and current revision.
+    fn verified_source(
+        &self,
+        journal: &Journal,
+        route: &Route,
+        id: &str,
+        raw: &Value,
+        bot: &str,
+    ) -> SendResult<(String, String)> {
+        if raw["id"] != id || !in_route(raw, route) {
             return Err(Failure::Forbidden.response());
         }
         if !raw["webhook_id"].is_null()
@@ -535,7 +684,7 @@ impl Discord {
         {
             return Err(Failure::Filtered.response());
         }
-        let body = project(&raw, route, None, bot, &self.config)
+        let body = project(raw, route, None, bot, &self.config)
             .ok_or_else(|| Failure::Unavailable.response())?;
         let author = body["author_id"]
             .as_str()
@@ -544,7 +693,7 @@ impl Discord {
             || body["author_is_bot"] != false
             || !matches!(body["type"].as_u64(), Some(0 | 19))
             || journal
-                .admitted_author(route, parent)
+                .admitted_author(route, id)
                 .map_err(unavailable)?
                 .as_deref()
                 != Some(author)
@@ -552,59 +701,67 @@ impl Discord {
             return Err(Failure::Unavailable.response());
         }
         let revision =
-            author_revision_in_guild(&raw, body["reply_to"].as_str(), Some(&route.guild_id));
+            author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&route.guild_id));
         let state = journal
-            .target_revision_state(route, parent, &revision, now_seconds())
+            .target_revision_state(route, id, &revision, now_seconds())
             .map_err(unavailable)?;
         if state != "active" {
             return Err(refused(state));
         }
-        let path = format!("/channels/{}/messages", route.channel_id);
-        let history = self
-            .get(
-                &format!("{path}?after={parent}&limit={}", MAX_SUBSEQUENT + 1),
-                deadline,
-            )
-            .await
-            .map_err(|e| e.response())?;
-        self.check_subsequent(&history, route, parent, author, bot)?;
-        Ok(revision)
+        Ok((author.to_owned(), revision))
     }
 
-    fn check_subsequent(
+    /// Later messages from a cited author, replies under a cited source, and
+    /// replies under Muse's confirmed `parts` of this conversation are new
+    /// input the draft has not accounted for unless they are cited
+    /// themselves. A genuine own post is the bot's earlier output, not input.
+    fn check_activity(
         &self,
-        history: &Value,
+        rows: &[&Value],
         route: &Route,
-        parent: &str,
-        author: &str,
+        cited: &HashMap<&str, String>,
+        parts: &HashSet<&str>,
         bot: &str,
     ) -> SendResult<()> {
         let gap = || refused("history_gap");
-        let rows = history
-            .as_array()
-            .filter(|rows| rows.len() <= MAX_SUBSEQUENT)
-            .ok_or_else(gap)?;
-        let mut previous = parent.parse::<u64>().map_err(|_| gap())?;
+        let mut first_by_author: HashMap<&str, u64> = HashMap::new();
+        for (id, author) in cited {
+            let snowflake = id.parse::<u64>().map_err(|_| gap())?;
+            first_by_author
+                .entry(author.as_str())
+                .and_modify(|first| *first = (*first).min(snowflake))
+                .or_insert(snowflake);
+        }
         let mut stale = false;
         let mut visible = vec![];
-        // Discord returns newest first, including for after=. Validate the full
-        // window before using it as evidence that unrelated traffic can pass.
-        for row in rows.iter().rev() {
-            let id = row["id"].as_str().filter(|s| valid_id(s)).ok_or_else(gap)?;
-            let snowflake = id.parse::<u64>().map_err(|_| gap())?;
-            let sender = row["author"]["id"]
-                .as_str()
-                .filter(|s| valid_id(s))
-                .ok_or_else(gap)?;
-            if !in_route(row, route) || snowflake <= previous {
-                return Err(gap());
+        for row in rows {
+            let id = row["id"].as_str().ok_or_else(gap)?;
+            if cited.contains_key(id) {
+                continue;
             }
-            previous = snowflake;
-            if sender == author || reply_to(row, route, parent).ok_or_else(gap)? {
-                stale = true;
-                if project(row, route, None, bot, &self.config).is_some() {
-                    visible.push(id);
+            let snowflake = id.parse::<u64>().map_err(|_| gap())?;
+            let sender = row["author"]["id"].as_str().ok_or_else(gap)?;
+            let parent = match reference_target(row, route).ok_or_else(gap)? {
+                Some(target) if cited.contains_key(target) || parts.contains(target) => {
+                    if !embedded_reference_matches(row, route, target) {
+                        return Err(gap());
+                    }
+                    Some(target)
                 }
+                _ => None,
+            };
+            let later = first_by_author
+                .get(sender)
+                .is_some_and(|first| snowflake > *first);
+            if !later && parent.is_none() {
+                continue;
+            }
+            if sender == bot && Self::is_own_post(row, route, bot, parent) {
+                continue;
+            }
+            stale = true;
+            if project(row, route, None, bot, &self.config).is_some() {
+                visible.push(id);
             }
         }
         if stale {
@@ -626,7 +783,7 @@ impl Discord {
             return false;
         }
         let Some(parent) = parent else {
-            return Self::is_standalone_text_post(raw);
+            return Self::is_standalone_post(raw);
         };
         let id = raw["id"].as_str().and_then(|id| id.parse::<u64>().ok());
         let embedded = &raw["referenced_message"];
@@ -672,12 +829,54 @@ fn in_route(raw: &Value, route: &Route) -> bool {
         && raw.get("guild_id").is_none_or(|g| g == &route.guild_id)
 }
 
+/// Validate a complete window after `after`, oldest first. Discord returns
+/// newest first, including for after=. Validate the full window before using
+/// it as evidence that unrelated traffic can pass.
+fn subsequent_rows<'h>(
+    history: &'h Value,
+    route: &Route,
+    after: &str,
+) -> SendResult<Vec<&'h Value>> {
+    let gap = || refused("history_gap");
+    let rows = history
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_SUBSEQUENT)
+        .ok_or_else(gap)?;
+    let mut previous = after.parse::<u64>().map_err(|_| gap())?;
+    let mut ordered = Vec::with_capacity(rows.len());
+    for row in rows.iter().rev() {
+        let id = row["id"].as_str().filter(|s| valid_id(s)).ok_or_else(gap)?;
+        let snowflake = id.parse::<u64>().map_err(|_| gap())?;
+        row["author"]["id"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .ok_or_else(gap)?;
+        if !in_route(row, route) || snowflake <= previous {
+            return Err(gap());
+        }
+        previous = snowflake;
+        ordered.push(row);
+    }
+    Ok(ordered)
+}
+
 // A default reference on a type-19 message is a reply. Pin notices,
 // forwards and references into another channel cannot answer this trigger.
 // None means the record is incomplete or contradicts its own reference.
 fn reply_to(raw: &Value, route: &Route, parent: &str) -> Option<bool> {
+    match reference_target(raw, route)? {
+        Some(target) if target == parent => {
+            embedded_reference_matches(raw, route, parent).then_some(true)
+        }
+        _ => Some(false),
+    }
+}
+
+/// The same-channel message a reply answers, `Some(None)` for anything else,
+/// or None for an incomplete reference.
+fn reference_target<'r>(raw: &'r Value, route: &Route) -> Option<Option<&'r str>> {
     if raw["type"].as_u64()? != 19 {
-        return Some(false);
+        return Some(None);
     }
     let reference = &raw["message_reference"];
     if reference["type"] == 1
@@ -686,7 +885,7 @@ fn reply_to(raw: &Value, route: &Route, parent: &str) -> Option<bool> {
             .as_array()
             .is_some_and(|v| !v.is_empty())
     {
-        return Some(false);
+        return Some(None);
     }
     if reference.get("type").is_some_and(|v| v != 0) {
         return None;
@@ -694,25 +893,24 @@ fn reply_to(raw: &Value, route: &Route, parent: &str) -> Option<bool> {
     let source = reference["channel_id"].as_str().filter(|s| valid_id(s))?;
     let target = reference["message_id"].as_str().filter(|s| valid_id(s))?;
     if source != route.channel_id
-        || target != parent
         || reference
             .get("guild_id")
             .is_some_and(|v| v != &route.guild_id)
     {
-        return Some(false);
+        return Some(None);
     }
+    Some(Some(target))
+}
+
+fn embedded_reference_matches(raw: &Value, route: &Route, parent: &str) -> bool {
     let embedded = &raw["referenced_message"];
-    if embedded
+    !(embedded
         .get("channel_id")
         .is_some_and(|v| v != &route.channel_id)
         || embedded
             .get("guild_id")
             .is_some_and(|v| v != &route.guild_id)
-        || embedded.get("id").is_some_and(|v| v != parent)
-    {
-        return None;
-    }
-    Some(true)
+        || embedded.get("id").is_some_and(|v| v != parent))
 }
 
 #[cfg(test)]

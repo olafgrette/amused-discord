@@ -333,7 +333,7 @@ impl Journal {
         outbound::checked_id(id)?;
         let digest = Sha256::digest(text.as_bytes());
         self.transaction(now, |tx| {
-            if let Some(prior) = outbound::prior_send(tx, route, None, id, &digest)? {
+            if let Some(prior) = outbound::prior_send(tx, route, None, id, &digest, &[])? {
                 return Ok(ProactiveReservation::Outcome(prior));
             }
             let session = route.session_id.to_string();

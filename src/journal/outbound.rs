@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 4, "unknown Discord journal schema");
+    ensure!(version <= 6, "unknown Discord journal schema");
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS reply_targets (
             envelope_id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE,
@@ -60,10 +60,34 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
              CHECK (attachment_sha256 IS NULL OR length(attachment_sha256)=32);",
         )?;
     }
+    // Authorization context is separate from the visible Discord parent. A
+    // NULL parent with context is an ordinary room post, not a proactive one.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS outbound_context (
+            position INTEGER NOT NULL REFERENCES outbound_entries(position) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            PRIMARY KEY (position, message_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS outbound_context_message
+            ON outbound_context(message_id, position);",
+    )?;
+    if version < 5 {
+        // Every earlier ordinary attempt cited exactly its reply parent.
+        tx.execute(
+            "INSERT OR IGNORE INTO outbound_context (position, message_id)
+             SELECT position, parent FROM outbound_entries
+             WHERE send_id IS NOT NULL AND parent IS NOT NULL",
+            [],
+        )?;
+    }
+    // Earlier image attempts kept only their digest. Never infer the rest.
+    if !tx.column_exists(None, "outbound_entries", "attachment_meta")? {
+        tx.execute_batch("ALTER TABLE outbound_entries ADD COLUMN attachment_meta TEXT;")?;
+    }
     proactive::initialize(&tx)?;
     scratchpad::initialize(&tx)?;
-    if version < 4 {
-        tx.pragma_update(None, "user_version", 4)?;
+    if version < 6 {
+        tx.pragma_update(None, "user_version", 6)?;
     }
     tx.commit()?;
     Ok(())
@@ -112,6 +136,57 @@ fn migrate_posts(tx: &Transaction<'_>) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// One outgoing staged PNG or JPEG, recorded with its digest at dispatch.
+#[derive(Debug)]
+pub struct StagedUpload {
+    pub sha256: [u8; 32],
+    pub file: ExpectedFile,
+}
+
+/// What Discord must report for the uploaded file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpectedFile {
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ExpectedFile {
+    /// The proof REST and Gateway share that one raw Discord attachment is
+    /// this upload. Discord can omit the MIME type and dimensions.
+    pub fn proven_by(&self, file: &Value) -> bool {
+        file["id"].as_str().is_some_and(valid_id)
+            && file["filename"] == *self.filename
+            && file["size"].as_u64() == Some(self.size)
+            && (file["content_type"].is_null() || file["content_type"] == *self.content_type)
+            && (file["width"].is_null() || file["width"] == self.width)
+            && (file["height"].is_null() || file["height"] == self.height)
+    }
+}
+
+// A missing list means no uploads. Anything else, including null, is malformed.
+fn file_list(files: Option<&Value>) -> Option<&[Value]> {
+    match files {
+        None => Some(&[]),
+        Some(Value::Array(files)) => Some(files),
+        Some(_) => None,
+    }
+}
+
+// A version 5 image attempt kept only its digest. That release always uploaded
+// image.png or image.jpg, so a contradictory name or supplied MIME type fails.
+fn legacy_upload(file: &Value) -> bool {
+    let mime = match file["filename"].as_str() {
+        Some("image.png") => "image/png",
+        Some("image.jpg") => "image/jpeg",
+        _ => return false,
+    };
+    file["id"].as_str().is_some_and(valid_id)
+        && (file["content_type"].is_null() || file["content_type"] == mime)
 }
 
 pub(super) fn prune(tx: &Transaction<'_>, cutoff: i64) -> Result<()> {
@@ -260,18 +335,48 @@ fn send_result(tx: &Transaction<'_>, route: &Route, send_id: &str) -> Result<Val
     Ok(send_receipt(serde_json::from_str(&raw)?))
 }
 
-// A NULL parent identifies a standalone attempt. Both kinds share one UUID
-// namespace and recover the same current receipt on an identical replay.
+pub(crate) const MAX_CONTEXT: usize = 50;
+
+// Callers normalize by numeric Discord ID. Valid IDs have no leading zeros,
+// so strictly increasing numbers also make the list a set.
+fn check_context(context: &[&str]) -> Result<()> {
+    ensure!(
+        !context.is_empty() && context.len() <= MAX_CONTEXT,
+        "invalid send context size"
+    );
+    let mut previous = 0;
+    for id in context {
+        ensure!(valid_id(id), "invalid send context ID");
+        let value: u64 = id.parse()?;
+        ensure!(value > previous, "unnormalized send context");
+        previous = value;
+    }
+    Ok(())
+}
+
+// Numeric order, because valid IDs have no leading zeros.
+fn reserved_context(db: &Connection, position: i64) -> Result<Vec<String>> {
+    let mut q = db.prepare(
+        "SELECT message_id FROM outbound_context WHERE position=?1
+         ORDER BY length(message_id), message_id",
+    )?;
+    Ok(q.query_map([position], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// A NULL parent with no context identifies a proactive attempt. All kinds share
+// one UUID namespace and recover the same current receipt on an identical replay.
 pub(super) fn prior_send(
     tx: &Transaction<'_>,
     route: &Route,
     parent: Option<&str>,
     send_id: &str,
     digest: &[u8],
+    context: &[&str],
 ) -> Result<Option<Value>> {
     let same = tx
         .query_row(
-            "SELECT guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent IS ?4 AND digest=?6
+            "SELECT position, guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent IS ?4 AND digest=?6
          FROM outbound_entries WHERE send_id=?5",
             params![
                 route.guild_id,
@@ -281,13 +386,15 @@ pub(super) fn prior_send(
                 send_id,
                 digest
             ],
-            |r| r.get::<_, bool>(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
         )
         .optional()?;
     match same {
         None => Ok(None),
-        Some(true) => Ok(Some(send_result(tx, route, send_id)?)),
-        Some(false) => Ok(Some(json!({"state":"refused","reason":"invalid"}))),
+        Some((position, true)) if reserved_context(tx, position)? == context => {
+            Ok(Some(send_result(tx, route, send_id)?))
+        }
+        Some(_) => Ok(Some(json!({"state":"refused","reason":"invalid"}))),
     }
 }
 
@@ -324,6 +431,7 @@ impl Journal {
         })
     }
 
+    /// A direct reply cites exactly its parent.
     pub fn reserve_send(
         &self,
         route: &Route,
@@ -332,11 +440,29 @@ impl Journal {
         digest: &str,
         now: i64,
     ) -> Result<Option<Value>> {
+        self.reserve_context_send(route, Some(parent), &[parent], send_id, digest, now)
+    }
+
+    /// Reserve an ordinary send that cites the normalized human `context`.
+    /// `reply_to` is the visible Discord parent, if any, and must be cited.
+    pub fn reserve_context_send(
+        &self,
+        route: &Route,
+        reply_to: Option<&str>,
+        context: &[&str],
+        send_id: &str,
+        digest: &str,
+        now: i64,
+    ) -> Result<Option<Value>> {
         checked_id(send_id)?;
-        ensure!(valid_id(parent), "invalid send parent");
+        check_context(context)?;
+        ensure!(
+            reply_to.is_none_or(|parent| context.contains(&parent)),
+            "send parent outside its context"
+        );
         let digest = Sha256::digest(digest.as_bytes());
         self.transaction(now, |tx| {
-            if let Some(prior) = prior_send(tx, route, Some(parent), send_id, &digest)? {
+            if let Some(prior) = prior_send(tx, route, reply_to, send_id, &digest, context)? {
                 return Ok(Some(prior));
             }
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM proactive_offers WHERE id=?1)",
@@ -346,8 +472,13 @@ impl Journal {
             tx.execute(
                 "INSERT INTO outbound_entries (guild_id,channel_id,session_id,parent,send_id,digest,state,result)
                  VALUES (?1,?2,?3,?4,?5,?6,'pending','{\"state\":\"pending\"}')",
-                params![route.guild_id, route.channel_id, route.session_id.to_string(), parent, send_id, &digest[..]],
+                params![route.guild_id, route.channel_id, route.session_id.to_string(), reply_to, send_id, &digest[..]],
             )?;
+            let position = tx.last_insert_rowid();
+            let mut cite = tx.prepare("INSERT INTO outbound_context (position, message_id) VALUES (?1, ?2)")?;
+            for id in context {
+                cite.execute(params![position, id])?;
+            }
             Ok(None)
         })
     }
@@ -361,30 +492,85 @@ impl Journal {
         attachment_sha256: Option<&[u8; 32]>,
         now: i64,
     ) -> Result<bool> {
+        self.start(
+            route,
+            Some(parent),
+            send_id,
+            &[(parent, revision.to_owned())],
+            attachment_sha256,
+            None,
+            now,
+        )
+    }
+
+    /// Mark the POST as started only if every cited source is still the
+    /// admitted revision. `revisions` must name exactly the reserved context,
+    /// normalized by numeric ID.
+    pub fn start_context_post(
+        &self,
+        route: &Route,
+        send_id: &str,
+        revisions: &[(&str, String)],
+        upload: Option<&StagedUpload>,
+        now: i64,
+    ) -> Result<bool> {
+        self.start(
+            route,
+            None,
+            send_id,
+            revisions,
+            upload.map(|u| &u.sha256),
+            upload.map(|u| &u.file),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        route: &Route,
+        parent: Option<&str>,
+        send_id: &str,
+        revisions: &[(&str, String)],
+        sha256: Option<&[u8; 32]>,
+        file: Option<&ExpectedFile>,
+        now: i64,
+    ) -> Result<bool> {
+        let ids: Vec<&str> = revisions.iter().map(|(id, _)| *id).collect();
+        check_context(&ids)?;
+        let sha256 = sha256.map(|hash| hash.as_slice());
+        let meta = file.map(serde_json::to_string).transpose()?;
         self.transaction(now, |tx| {
-            let Some(target) = target(tx, route, parent, now)?.filter(|t| t.matches(revision))
-            else {
+            let session = route.session_id.to_string();
+            // A proactive attempt has no context and cannot start here.
+            let Some(position) = tx.query_row(
+                "SELECT position FROM outbound_entries WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3
+                 AND send_id=?4 AND (?5 IS NULL OR parent=?5) AND state='pending' AND post_started=0",
+                params![route.guild_id, route.channel_id, session, send_id, parent],
+                |r| r.get::<_, i64>(0),
+            ).optional()? else {
                 return Ok(false);
             };
+            ensure!(reserved_context(tx, position)? == ids, "send context mismatch");
+            let mut targets = Vec::with_capacity(revisions.len());
+            for (id, revision) in revisions {
+                match target(tx, route, id, now)? {
+                    Some(t) if t.matches(revision) => targets.push(t.id),
+                    _ => return Ok(false),
+                }
+            }
+            // A rate-limited retry must dispatch exactly the same upload.
             let started = tx.execute(
-                "UPDATE outbound_entries SET post_started=1,attachment_sha256=?6
-                 WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND parent=?4 AND send_id=?5
-                 AND state='pending' AND post_started=0
-                 AND (attachment_sha256 IS NULL OR attachment_sha256 IS ?6)",
-                params![
-                    route.guild_id,
-                    route.channel_id,
-                    route.session_id.to_string(),
-                    parent,
-                    send_id,
-                    attachment_sha256.map(|hash| hash.as_slice()),
-                ],
+                "UPDATE outbound_entries SET post_started=1,attachment_sha256=?2,attachment_meta=?3
+                 WHERE position=?1 AND (attachment_sha256 IS NULL
+                     OR (attachment_sha256 IS ?2 AND attachment_meta IS ?3))",
+                params![position, sha256, meta],
             )? == 1;
             if started {
-                tx.execute(
-                    "UPDATE reply_targets SET used=1 WHERE envelope_id=?1",
-                    [target.id],
-                )?;
+                let mut used = tx.prepare("UPDATE reply_targets SET used=1 WHERE envelope_id=?1")?;
+                for id in targets {
+                    used.execute([id])?;
+                }
             }
             Ok(started)
         })
@@ -482,6 +668,44 @@ impl Journal {
         ).optional()?)
     }
 
+    /// Of `messages`, the posts by `bot` on this route that confirm an
+    /// ordinary send citing any of `sources`. Proactive and passive posts
+    /// cite nothing and never match. Read-only.
+    pub fn conversation_posts(
+        &self,
+        route: &Route,
+        bot: &str,
+        messages: &[&str],
+        sources: &[&str],
+    ) -> Result<Vec<String>> {
+        if messages.is_empty() || sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.db()?;
+        let mut q = db.prepare(
+            "SELECT p.message_id FROM outbound_entries a
+             JOIN outbound_entries p ON p.position=a.receipt_position
+             WHERE a.guild_id=?1 AND a.channel_id=?2 AND a.session_id=?3
+             AND a.send_id IS NOT NULL AND a.state='posted'
+             AND p.guild_id=?1 AND p.channel_id=?2 AND p.session_id=?3 AND p.author_id=?4
+             AND p.message_id IN (SELECT value FROM json_each(?5))
+             AND EXISTS (SELECT 1 FROM outbound_context c WHERE c.position=a.position
+                 AND c.message_id IN (SELECT value FROM json_each(?6)))",
+        )?;
+        let rows = q.query_map(
+            params![
+                route.guild_id,
+                route.channel_id,
+                route.session_id.to_string(),
+                bot,
+                serde_json::to_string(messages)?,
+                serde_json::to_string(sources)?,
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn entries(
         &self,
         route: &Route,
@@ -492,13 +716,18 @@ impl Journal {
         let db = self.db()?;
         // A matched attempt and receipt appear together at the receipt's stable
         // position. Unmatched attempts stay visible even after other replies.
+        // Every cited source finds an attempt. A receipt without a matched
+        // attempt is found only through its visible Discord parent.
         let mut q = db.prepare(
             "SELECT e.position,e.result,coalesce(e.send_id,a.send_id),
              nullif(lower(hex(coalesce(e.attachment_sha256,a.attachment_sha256))), '')
              FROM outbound_entries e
              LEFT JOIN outbound_entries a ON a.receipt_position=e.position
-             WHERE e.guild_id=?1 AND e.channel_id=?2 AND e.session_id=?3 AND e.parent=?4
-             AND e.position>?5 AND e.receipt_position IS NULL ORDER BY e.position LIMIT ?6",
+             WHERE e.guild_id=?1 AND e.channel_id=?2 AND e.session_id=?3
+             AND e.position>?5 AND e.receipt_position IS NULL
+             AND ((e.send_id IS NULL AND e.parent=?4) OR EXISTS (SELECT 1 FROM outbound_context c
+                 WHERE c.message_id=?4 AND c.position IN (e.position, a.position)))
+             ORDER BY e.position LIMIT ?6",
         )?;
         let mut rows = q.query(params![
             route.guild_id,
@@ -781,32 +1010,51 @@ struct DispatchedAttempt {
 
 // Resolve the Discord binding before assigning ownership or queuing any echo.
 // An unresolved dispatch can outlive both its Muse route and its proactive offer.
+// Every attempt confirms only a post with exactly its uploads: none for text,
+// including every proactive attempt, and the staged file for an image. Unknown
+// files never confirm an attempt.
 fn dispatched_attempt(
     tx: &Transaction<'_>,
     route: &Route,
     parent: Option<&str>,
     send_id: &str,
+    files: Option<&[Value]>,
 ) -> Result<Option<DispatchedAttempt>> {
+    let Some(files) = files else {
+        return Ok(None);
+    };
     let row = tx.query_row(
         "SELECT a.position,a.session_id,
-            (a.parent IS NOT NULL OR EXISTS(SELECT 1 FROM proactive_offers o WHERE o.id=a.send_id AND o.state='spent'))
+            (a.parent IS NOT NULL OR EXISTS(SELECT 1 FROM outbound_context c WHERE c.position=a.position)
+             OR EXISTS(SELECT 1 FROM proactive_offers o WHERE o.id=a.send_id AND o.state='spent')),
+            a.attachment_sha256 IS NOT NULL, a.attachment_meta
          FROM outbound_entries a WHERE a.guild_id=?1 AND a.channel_id=?2 AND a.parent IS ?3 AND a.send_id=?4
          AND a.state IN ('pending','unknown') AND a.post_started=1 AND a.receipt_position IS NULL",
         params![route.guild_id, route.channel_id, parent, send_id],
-        |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+        |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?,
+            r.get::<_, Option<String>>(4)?)),
     ).optional()?;
-    row.map(|(position, session, enabled)| {
-        let session_id = Uuid::try_parse(&session)?;
-        Ok(DispatchedAttempt {
-            position,
-            route: Route {
-                session_id,
-                ..route.clone()
-            },
-            echo: enabled && session_id == route.session_id,
-        })
-    })
-    .transpose()
+    let Some((position, session, enabled, staged, meta)) = row else {
+        return Ok(None);
+    };
+    let proven = match (staged, meta, files) {
+        (false, _, files) => files.is_empty(),
+        (true, Some(meta), [file]) => serde_json::from_str::<ExpectedFile>(&meta)?.proven_by(file),
+        (true, None, [file]) => legacy_upload(file),
+        (true, _, _) => false,
+    };
+    if !proven {
+        return Ok(None);
+    }
+    let session_id = Uuid::try_parse(&session)?;
+    Ok(Some(DispatchedAttempt {
+        position,
+        route: Route {
+            session_id,
+            ..route.clone()
+        },
+        echo: enabled && session_id == route.session_id,
+    }))
 }
 
 // Either transport can supply a nonce for a previously observed receipt.
@@ -854,12 +1102,55 @@ fn recover_passive_post(
 impl Journal {
     /// `send_id` identifies a receipt verified against the authenticated bot
     /// and the raw Discord reference. A passive observation can omit it.
+    /// The projected body is the only file evidence, and projection can drop
+    /// files. A withheld receipt therefore never confirms an attempt here.
+    /// Transports use `record_post_with_files`.
     pub fn record_post(
         &self,
         observed_route: &Route,
         revision: &str,
         body: &Value,
         send_id: Option<&str>,
+        now: i64,
+    ) -> Result<Value> {
+        self.record_post_files(
+            observed_route,
+            revision,
+            body,
+            send_id,
+            file_list(body.get("attachments")).filter(|_| body.get("context_state").is_none()),
+            now,
+        )
+    }
+
+    /// `raw_attachments` is the attachment list on the raw Discord message,
+    /// before projection or filtering. Only it can prove an upload.
+    pub fn record_post_with_files(
+        &self,
+        observed_route: &Route,
+        revision: &str,
+        body: &Value,
+        send_id: Option<&str>,
+        raw_attachments: Option<&Value>,
+        now: i64,
+    ) -> Result<Value> {
+        let raw = file_list(raw_attachments);
+        // A visible list that disagrees with the raw message is malformed.
+        let files = match body.get("attachments") {
+            None | Some(Value::Null) => raw,
+            Some(Value::Array(files)) => raw.filter(|raw| raw.len() == files.len()),
+            Some(_) => None,
+        };
+        self.record_post_files(observed_route, revision, body, send_id, files, now)
+    }
+
+    fn record_post_files(
+        &self,
+        observed_route: &Route,
+        revision: &str,
+        body: &Value,
+        send_id: Option<&str>,
+        files: Option<&[Value]>,
         now: i64,
     ) -> Result<Value> {
         ensure!(
@@ -907,7 +1198,7 @@ impl Journal {
         let (result, gap) = self.transaction(now, |tx| {
             proactive::observe_create(tx, observed_route, Some(message), now)?;
             let attempt = match send_id {
-                Some(id) => dispatched_attempt(tx, observed_route, parent, id)?,
+                Some(id) => dispatched_attempt(tx, observed_route, parent, id, files)?,
                 None => None,
             };
             let route = attempt.as_ref().map_or(observed_route, |a| &a.route);
@@ -917,8 +1208,11 @@ impl Journal {
                 recover_passive_post(tx, route, message, author, parent)?;
             }
             let old = post(tx, route, message)?;
+            let visible_create = old.as_ref().is_some_and(|p| {
+                !p.changed && p.result["state"] == "posted" && p.result.get("context_state").is_none()
+            });
             let mut gap = None;
-            let (position, result) = if let Some(mut old) = old {
+            let (position, mut result) = if let Some(mut old) = old {
                 if old.author != author || (old.result.get("reply_to").is_some() && old.parent.as_deref() != parent) {
                     return Ok((json!({"state":"unknown"}), None));
                 }
@@ -982,6 +1276,19 @@ impl Journal {
                 (position, result)
             };
             if let Some(a) = &attempt && link_attempt(tx, a.position, position, now)? {
+                // A passive create may have supplied different files. Use the
+                // create that proved this send, without undoing a later change
+                // or restoring withdrawn content. Keep one safe queued echo.
+                if visible_create && !hidden {
+                    let verified = projection(route, message, parent, body)?;
+                    if verified != result && tx.execute(
+                        "UPDATE outbound_entries SET result=?2 WHERE position=?1 AND edited_at IS NULL",
+                        params![position, verified.to_string()],
+                    )? == 1 {
+                        result = verified;
+                        preserve_posted_identity(tx, route, message)?;
+                    }
+                }
                 // A nonce-free create or edit may already be queued. Withdraw
                 // pending deliveries outside the confirmed audience.
                 tx.execute(
@@ -1042,5 +1349,7 @@ impl Journal {
     }
 }
 
+#[cfg(test)]
+mod context_tests;
 #[cfg(test)]
 mod tests;

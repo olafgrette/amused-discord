@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+mod context;
 mod proactive;
 
 const SEND: &str = "13202c52-10e4-41f3-97bd-04b986837334";
@@ -52,6 +53,8 @@ struct State {
     global_rate_limit_headers: bool,
     grant: u64,
     parent: Value,
+    // Other admitted sources, served by ID.
+    messages: std::collections::HashMap<String, Value>,
     later: Value,
     responses: VecDeque<Option<Response>>,
     gates: VecDeque<Gate>,
@@ -108,6 +111,7 @@ impl Fixture {
             channel_type: 11,
             grant: READ_HISTORY | (1 << 38) | ATTACH_FILES,
             parent: message(PARENT, "84", "original question"),
+            messages: Default::default(),
             later: json!([]),
             responses: VecDeque::new(),
             gates: VecDeque::new(),
@@ -137,7 +141,11 @@ impl Fixture {
     }
 
     fn admit(&self, now: i64) {
-        let raw = &self.state.lock().unwrap().parent;
+        let raw = self.state.lock().unwrap().parent.clone();
+        self.admit_raw(&raw, now);
+    }
+
+    fn admit_raw(&self, raw: &Value, now: i64) {
         let body = project(raw, self.route(), None, "42", &self.discord.config).unwrap();
         let revision = author_revision(raw, body["reply_to"].as_str());
         self.journal
@@ -219,7 +227,18 @@ async fn serve(conn: TcpStream, state: Arc<Mutex<State>>) {
                 Some((200, json!({"permissions":state.grant.to_string()})))
             }
             "/channels/81/messages/100" => Some((200, state.parent.clone())),
-            HISTORY | "/channels/81/messages?limit=1" => {
+            other if other.starts_with("/channels/81/messages/") => {
+                let id = &other["/channels/81/messages/".len()..];
+                Some(match state.messages.get(id) {
+                    Some(raw) => (200, raw.clone()),
+                    None => (404, json!({"code":10008})),
+                })
+            }
+            other
+                if other == "/channels/81/messages?limit=1"
+                    || (other.starts_with("/channels/81/messages?after=")
+                        && other.ends_with("&limit=51")) =>
+            {
                 state.scans += 1;
                 Some((200, state.later.clone()))
             }
@@ -646,9 +665,11 @@ async fn an_image_added_after_admission_makes_the_text_draft_stale() {
 #[tokio::test]
 async fn bounded_history_requires_order_scope_and_enough_relation_evidence() {
     let f = Fixture::new().await;
-    let validate = |rows| {
+    let cited = std::collections::HashMap::from([(PARENT, "84".to_owned())]);
+    let validate = |history: Value| -> SendResult<()> {
+        let rows = subsequent_rows(&history, f.route(), PARENT)?;
         f.discord
-            .check_subsequent(&rows, f.route(), PARENT, "84", "42")
+            .check_activity(&rows, f.route(), &cited, &HashSet::new(), "42")
     };
     let unrelated = |id: u64| message(&id.to_string(), "90", "other conversation");
     let rows: Vec<_> = (101..=150).rev().map(unrelated).collect();
@@ -662,6 +683,12 @@ async fn bounded_history_requires_order_scope_and_enough_relation_evidence() {
         assert_eq!(validate(rows), Err(refused("history_gap")));
     }
     let mut reply = posted();
+    // The bot's genuine reply is earlier output, not new input.
+    assert!(validate(json!([reply])).is_ok());
+    reply["webhook_id"] = "400".into();
+    assert_eq!(validate(json!([reply])).unwrap_err()["reason"], "stale");
+    reply["webhook_id"] = Value::Null;
+    reply["author"] = json!({"id":"90"});
     assert_eq!(
         validate(json!([reply])),
         Err(json!({"state":"refused","reason":"stale","message_ids":["110"]}))

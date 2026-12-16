@@ -215,7 +215,8 @@ fn image_digest_commits_with_dispatch_and_survives_restart_and_receipt_linkage()
         json!({"state":"unknown","send_id":SECOND,"attachment_sha256":"ab".repeat(32)})
     );
     let mut post = body(&r, "50", "posted", true);
-    post["attachments"] = json!([{"id":"60","filename":"image.png"}]);
+    post["attachments"] =
+        json!([{"id":"60","filename":"image.png","size":70,"content_type":"image/png"}]);
     j.record_post(&r, "image", &post, Some(SECOND), NOW)
         .unwrap();
     let rows = j.entries(&r, "30", 0, 10).unwrap();
@@ -301,9 +302,14 @@ fn http_and_gateway_share_one_receipt_and_echo_even_without_a_nonce() {
         let (_dir, j, r) = setup();
         admit(&j, &r);
         settle_head(&j, &r);
-        start(&j, &r, FIRST);
+        // The echo carries a file, so the attempt must have staged it.
+        reserve(&j, &r, FIRST);
+        assert!(
+            j.start_post(&r, "30", FIRST, "original", Some(&[2; 32]), NOW)
+                .unwrap()
+        );
         let mut post = body(&r, "50", "posted", true);
-        post["attachments"] = json!([{"id":"60","filename":"a.png","width":124}]);
+        post["attachments"] = json!([{"id":"60","filename":"image.png","size":70,"width":124}]);
         let ids = if gateway_first {
             [None, Some(FIRST)]
         } else {
@@ -327,6 +333,50 @@ fn http_and_gateway_share_one_receipt_and_echo_even_without_a_nonce() {
         assert_eq!(j.peek(&r, NOW).unwrap().unwrap().body, post);
         settle_head(&j, &r);
         assert!(j.peek(&r, NOW).unwrap().is_none());
+    }
+}
+
+#[test]
+fn verified_text_replaces_only_an_unchanged_visible_passive_create() {
+    for change in ["none", "edited", "filtered", "deleted"] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        settle_head(&j, &r);
+        start(&j, &r, FIRST);
+        let verified = body(&r, "50", "posted", true);
+        let mut passive = verified.clone();
+        passive["attachments"] = json!([{"id":"60","filename":"notes.txt","size":1}]);
+        j.record_post(&r, "passive", &passive, None, NOW).unwrap();
+        if change != "none" {
+            let mut update = body(&r, "50", "update", true);
+            match change {
+                "edited" => update["text"] = "corrected".into(),
+                "filtered" => {
+                    update.as_object_mut().unwrap().remove("text");
+                    update["context_state"] = "filtered".into();
+                }
+                _ => update["event"] = "delete".into(),
+            }
+            j.record_change(&r, change, &update, NOW + 1).unwrap();
+        }
+        let result = j
+            .record_post(&r, "verified", &verified, Some(FIRST), NOW + 2)
+            .unwrap();
+        let rows = j.entries(&r, "30", 0, 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1["send_id"], FIRST);
+        assert!(rows[0].1.get("attachments").is_none());
+        assert!(result.get("attachments").is_none());
+        match change {
+            "none" => assert_eq!(result["text"], verified["text"]),
+            "edited" => assert_eq!(result["text"], "corrected"),
+            _ => {
+                assert_eq!(result["context_state"], change);
+                assert!(result.get("text").is_none());
+            }
+        }
+        let echo = j.peek(&r, NOW + 2).unwrap().unwrap().body;
+        assert_eq!(echo, posted_identity(false));
     }
 }
 

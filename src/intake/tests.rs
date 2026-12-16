@@ -312,6 +312,8 @@ async fn only_a_standalone_text_echo_can_confirm_a_parentless_attempt() {
         for (key, value) in [
             ("message_reference", json!({"type":1})),
             ("attachments", json!([{"id":"8500","filename":"pic.png"}])),
+            ("attachments", json!({"id":"8500"})),
+            ("attachments", Value::Null),
             ("message_reference", json!({"broken":true})),
             ("message_snapshots", json!({})),
             ("flags", json!("invalid")),

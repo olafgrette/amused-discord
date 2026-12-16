@@ -1,0 +1,746 @@
+//! Ordinary sends that cite several human sources, with or without a reply.
+use super::*;
+use tempfile::TempDir;
+
+const NOW: i64 = 1_767_225_600;
+const FIRST: &str = "00000000-0000-4000-8000-000000000001";
+const SECOND: &str = "00000000-0000-4000-8000-000000000002";
+const THIRD: &str = "00000000-0000-4000-8000-000000000003";
+const CONTEXT: [&str; 2] = ["30", "31"];
+
+fn test_route() -> Route {
+    Route {
+        guild_id: "10".into(),
+        channel_id: "20".into(),
+        session_id: Uuid::from_u128(1),
+    }
+}
+
+fn setup() -> (TempDir, Journal, Route) {
+    let root = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&root.path().join("state")).unwrap();
+    (root, journal, test_route())
+}
+
+fn human(route: &Route, id: &str, author: &str) -> Value {
+    json!({"v":1, "guild_id":route.guild_id, "channel_id":route.channel_id, "message_id":id,
+        "event":"create", "author_id":author, "author_is_bot":false,
+        "timestamp":"2026-01-01T00:00:00Z", "type":0, "text":"question", "reply_to":null,
+        "is_direct_address":false, "is_owner_message":false})
+}
+
+fn admit(j: &Journal, r: &Route) {
+    j.enqueue(r, "rev30", &human(r, "30", "41"), NOW).unwrap();
+    j.enqueue(r, "rev31", &human(r, "31", "42"), NOW).unwrap();
+}
+
+fn revisions() -> Vec<(&'static str, String)> {
+    vec![("30", "rev30".into()), ("31", "rev31".into())]
+}
+
+fn room_post(route: &Route, id: &str) -> Value {
+    json!({"v":1, "guild_id":route.guild_id, "channel_id":route.channel_id, "message_id":id,
+        "event":"posted", "author_id":"40", "author_is_bot":true,
+        "timestamp":"2026-01-01T00:00:00Z", "type":0, "text":"answer", "reply_to":null,
+        "is_direct_address":false, "is_owner_message":false})
+}
+
+fn reserve_room(j: &Journal, r: &Route, id: &str) {
+    assert_eq!(
+        j.reserve_context_send(r, None, &CONTEXT, id, "room", NOW)
+            .unwrap(),
+        None
+    );
+}
+
+fn upload() -> StagedUpload {
+    StagedUpload {
+        sha256: [7; 32],
+        file: ExpectedFile {
+            filename: "image.png".into(),
+            content_type: "image/png".into(),
+            size: 70,
+            width: 8,
+            height: 6,
+        },
+    }
+}
+
+/// The raw Discord attachment for `upload()`.
+fn raw_file(id: &str) -> Value {
+    json!({"id":id,"filename":"image.png","content_type":"image/png","size":70,"width":8,"height":6})
+}
+
+fn raw_files(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| raw_file(&(60 + i).to_string()))
+            .collect(),
+    )
+}
+
+fn start_room(j: &Journal, r: &Route, id: &str, image: Option<&StagedUpload>) -> bool {
+    j.start_context_post(r, id, &revisions(), image, NOW)
+        .unwrap()
+}
+
+fn sent(rows: &[(i64, Value)]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|(_, v)| {
+            (
+                v["send_id"].as_str().unwrap_or(""),
+                v["message_id"].as_str().unwrap_or(""),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_room_post_and_its_follow_up_are_recovered_through_every_cited_source() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    assert!(start_room(&j, &r, FIRST, None));
+    let posted = j
+        .record_post(&r, "own", &room_post(&r, "50"), Some(FIRST), NOW)
+        .unwrap();
+    assert_eq!(posted["reply_to"], Value::Null);
+    assert_eq!(posted["message_id"], "50");
+    // The confirmed post does not stale either source.
+    for source in CONTEXT {
+        assert_eq!(j.target_state(&r, source, NOW).unwrap(), "active");
+    }
+    reserve_room(&j, &r, SECOND);
+    assert!(start_room(&j, &r, SECOND, None));
+    assert_eq!(
+        j.finish_send(&r, SECOND, &json!({"state":"unknown"}), NOW)
+            .unwrap()["state"],
+        "unknown"
+    );
+    for source in CONTEXT {
+        let rows = j.entries(&r, source, 0, 50).unwrap();
+        assert_eq!(sent(&rows), [(FIRST, "50"), (SECOND, "")]);
+        assert_eq!(rows[0].1["reply_to"], Value::Null);
+        assert_eq!(rows[1].1, json!({"state":"unknown","send_id":SECOND}));
+    }
+    assert!(j.entries(&r, "32", 0, 50).unwrap().is_empty());
+    // A replay returns the recorded outcome. It cannot start a second POST.
+    assert_eq!(
+        j.reserve_context_send(&r, None, &CONTEXT, FIRST, "room", NOW)
+            .unwrap()
+            .unwrap()["state"],
+        "posted"
+    );
+    assert!(!start_room(&j, &r, FIRST, None));
+    // Nor does it extend their window.
+    for source in CONTEXT {
+        assert_eq!(
+            j.target_state(&r, source, NOW + LIFETIME).unwrap(),
+            "expired"
+        );
+    }
+}
+
+#[test]
+fn a_reply_with_context_keeps_its_parent_separate_from_authorization() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    assert_eq!(
+        j.reserve_context_send(&r, Some("31"), &CONTEXT, FIRST, "reply", NOW)
+            .unwrap(),
+        None
+    );
+    // The visible parent and the cited set are both part of the reservation.
+    for (parent, context) in [(None, &CONTEXT[..]), (Some("31"), &CONTEXT[1..])] {
+        assert_eq!(
+            j.reserve_context_send(&r, parent, context, FIRST, "reply", NOW)
+                .unwrap()
+                .unwrap()["reason"],
+            "invalid"
+        );
+    }
+    assert!(!j.start_post(&r, "30", FIRST, "rev30", None, NOW).unwrap());
+    assert!(start_room(&j, &r, FIRST, None));
+    let mut post = room_post(&r, "50");
+    post["type"] = 19.into();
+    post["reply_to"] = "31".into();
+    assert_eq!(
+        j.record_post(&r, "own", &post, Some(FIRST), NOW).unwrap()["reply_to"],
+        "31"
+    );
+    for source in CONTEXT {
+        assert_eq!(
+            sent(&j.entries(&r, source, 0, 50).unwrap()),
+            [(FIRST, "50")]
+        );
+    }
+}
+
+#[test]
+fn every_source_must_be_current_when_the_post_starts() {
+    for change in ["edit", "delete", "expire", "unadmitted"] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        let context: &[&str] = if change == "unadmitted" {
+            &["30", "31", "32"]
+        } else {
+            &CONTEXT
+        };
+        j.reserve_context_send(&r, None, context, FIRST, "room", NOW)
+            .unwrap();
+        let mut current: Vec<(&str, String)> = revisions();
+        let mut now = NOW;
+        match change {
+            "edit" => {
+                let mut update = human(&r, "31", "42");
+                update["event"] = "update".into();
+                j.enqueue(&r, "edited", &update, NOW).unwrap();
+            }
+            "delete" => j.note_unseen_delete(&r, "31", NOW).unwrap(),
+            "expire" => now += LIFETIME,
+            _ => current.push(("32", "rev32".into())),
+        }
+        assert!(
+            !j.start_context_post(&r, FIRST, &current, None, now)
+                .unwrap(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn start_requires_exactly_the_reserved_normalized_context() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    let reversed = vec![("31", "rev31".into()), ("30", "rev30".into())];
+    let subset = vec![("30", "rev30".to_string())];
+    for wrong in [reversed, subset] {
+        assert!(j.start_context_post(&r, FIRST, &wrong, None, NOW).is_err());
+    }
+    // An unnormalized or inconsistent reservation is a caller error.
+    for (parent, context) in [
+        (None, &["31", "30"][..]),
+        (None, &["30", "30"][..]),
+        (None, &[][..]),
+        (Some("32"), &CONTEXT[..]),
+        (None, &["030"][..]),
+    ] {
+        assert!(
+            j.reserve_context_send(&r, parent, context, SECOND, "room", NOW)
+                .is_err()
+        );
+    }
+    let many: Vec<String> = (100..151).map(|i| i.to_string()).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert!(
+        j.reserve_context_send(&r, None, &many, SECOND, "room", NOW)
+            .is_err()
+    );
+    assert!(
+        j.reserve_context_send(&r, None, &many[..50], SECOND, "room", NOW)
+            .unwrap()
+            .is_none()
+    );
+    assert!(start_room(&j, &r, FIRST, None));
+}
+
+#[test]
+fn send_ids_are_unique_across_routes_kinds_and_proactive_offers() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    let other = Route {
+        session_id: Uuid::from_u128(2),
+        ..r.clone()
+    };
+    assert_eq!(
+        j.reserve_context_send(&other, None, &CONTEXT, FIRST, "room", NOW)
+            .unwrap()
+            .unwrap()["reason"],
+        "invalid"
+    );
+    // A room post and a proactive post share a NULL parent but not a kind.
+    assert_eq!(
+        j.reserve_proactive(&r, FIRST, "room", NOW).unwrap(),
+        ProactiveReservation::Outcome(json!({"state":"refused","reason":"invalid"}))
+    );
+    let quiet = NOW + 2 * 24 * 60 * 60;
+    assert!(j.offer_proactive(&other, THIRD, None, 0, quiet).unwrap());
+    assert_eq!(
+        j.reserve_context_send(&other, None, &["30"], THIRD, "room", quiet)
+            .unwrap()
+            .unwrap()["reason"],
+        "invalid"
+    );
+    assert!(matches!(
+        j.reserve_proactive(&other, THIRD, "hello", quiet).unwrap(),
+        ProactiveReservation::Claimed { .. }
+    ));
+    // A proactive attempt has no context. It cannot start as an ordinary send.
+    assert!(
+        j.start_context_post(&other, THIRD, &[("30", "rev30".into())], None, quiet)
+            .unwrap_err()
+            .to_string()
+            .contains("context mismatch")
+    );
+}
+
+#[test]
+fn standalone_attachments_must_match_the_attempt() {
+    let image = upload();
+    let file = raw_file("60");
+    for (staged, files, links) in [
+        (None, json!([]), true),
+        (None, json!([file]), false),
+        (Some(&image), json!([file]), true),
+        (Some(&image), json!([file, file]), false),
+        (None, json!("malformed"), false),
+    ] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        reserve_room(&j, &r, FIRST);
+        assert!(start_room(&j, &r, FIRST, staged));
+        let mut post = room_post(&r, "50");
+        post["attachments"] = files.clone();
+        j.record_post(&r, "own", &post, Some(FIRST), NOW).unwrap();
+        let state = j
+            .finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+            .unwrap()["state"]
+            .clone();
+        assert_eq!(state == "posted", links, "{staged:?} {files}");
+    }
+}
+
+#[test]
+fn a_confirmed_room_post_authorizes_notes_only_for_its_cited_sources() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    j.enqueue(&r, "rev32", &human(&r, "32", "43"), NOW).unwrap();
+    reserve_room(&j, &r, FIRST);
+    assert!(start_room(&j, &r, FIRST, None));
+    assert_eq!(j.note_reply_author(&r, "30", FIRST, NOW).unwrap(), None);
+    j.record_post(&r, "own", &room_post(&r, "50"), Some(FIRST), NOW)
+        .unwrap();
+    for source in CONTEXT {
+        assert_eq!(
+            j.note_reply_author(&r, source, FIRST, NOW)
+                .unwrap()
+                .as_deref(),
+            Some("40")
+        );
+    }
+    assert_eq!(j.note_reply_author(&r, "32", FIRST, NOW).unwrap(), None);
+    let add = |source: &str, author: &str, revision: &str, note: &str| {
+        j.apply_note(
+            &r,
+            source,
+            FIRST,
+            note,
+            author,
+            revision,
+            scratchpad::Mutation::Add {
+                kind: "note".into(),
+                text: "cited".into(),
+                person_id: None,
+            },
+            NOW,
+        )
+        .unwrap()["state"]
+            .clone()
+    };
+    assert_eq!(add("31", "42", "rev31", SECOND), "added");
+    assert_eq!(add("32", "43", "rev32", THIRD), "refused");
+}
+
+#[test]
+fn migration_binds_old_attempts_to_their_reply_parent() {
+    let (dir, j, r) = setup();
+    admit(&j, &r);
+    for id in [FIRST, SECOND, THIRD] {
+        assert_eq!(j.reserve_send(&r, "30", id, "digest", NOW).unwrap(), None);
+    }
+    for id in [FIRST, SECOND] {
+        assert!(j.start_post(&r, "30", id, "rev30", None, NOW).unwrap());
+    }
+    let mut post = room_post(&r, "50");
+    post["type"] = 19.into();
+    post["reply_to"] = "30".into();
+    j.record_post(&r, "own", &post, Some(FIRST), NOW).unwrap();
+    // Recreate the version 4 schema around the confirmed, started and
+    // unstarted attempts.
+    j.db()
+        .unwrap()
+        .execute_batch("DROP TABLE outbound_context; PRAGMA user_version=4;")
+        .unwrap();
+    drop(j);
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    let rows = j.entries(&r, "30", 0, 50).unwrap();
+    assert_eq!(sent(&rows), [(SECOND, ""), (THIRD, ""), (FIRST, "50")]);
+    assert_eq!(rows[0].1["state"], "unknown");
+    assert_eq!(rows[1].1["reason"], "interrupted_before_post");
+    // Old and new callers replay the same legacy reservation.
+    assert_eq!(
+        j.reserve_send(&r, "30", FIRST, "digest", NOW)
+            .unwrap()
+            .unwrap()["state"],
+        "posted"
+    );
+    assert_eq!(
+        j.reserve_context_send(&r, Some("30"), &["30"], SECOND, "digest", NOW)
+            .unwrap()
+            .unwrap()["state"],
+        "unknown"
+    );
+    assert_eq!(
+        j.note_reply_author(&r, "30", FIRST, NOW)
+            .unwrap()
+            .as_deref(),
+        Some("40")
+    );
+    let version: i64 = j
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+}
+
+#[test]
+fn a_remapped_route_cannot_borrow_a_room_post_or_its_sources() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    assert!(start_room(&j, &r, FIRST, None));
+    let remap = Route {
+        session_id: Uuid::from_u128(2),
+        ..r.clone()
+    };
+    // The nonce correlates the echo to the original route.
+    assert_eq!(
+        j.record_post(&remap, "own", &room_post(&r, "50"), Some(FIRST), NOW)
+            .unwrap()["state"],
+        "unknown"
+    );
+    assert_eq!(sent(&j.entries(&r, "30", 0, 50).unwrap()), [(FIRST, "50")]);
+    assert!(j.entries(&remap, "30", 0, 50).unwrap().is_empty());
+    assert!(
+        !j.start_context_post(&remap, FIRST, &revisions(), None, NOW)
+            .unwrap()
+    );
+}
+
+fn filtered_echo(route: &Route, id: &str) -> Value {
+    json!({"event":"posted", "context_state":"filtered", "guild_id":route.guild_id,
+        "channel_id":route.channel_id, "message_id":id, "author_id":"40", "reply_to":null})
+}
+
+#[test]
+fn the_raw_file_count_must_match_a_standalone_attempt_exactly() {
+    let image = upload();
+    let file = raw_file("60");
+    let mut visible = room_post(&test_route(), "50");
+    visible["attachments"] = json!([file]);
+    let mut text = room_post(&test_route(), "50");
+    text["attachments"] = json!([]);
+    let mut malformed = text.clone();
+    malformed["attachments"] = json!("malformed");
+    let hidden = filtered_echo(&test_route(), "50");
+    for (staged, body, raw, links) in [
+        (None, &text, 0, true),
+        (None, &hidden, 0, true),
+        (None, &hidden, 1, false),
+        (None, &text, 1, false),
+        (None, &malformed, 0, false),
+        (Some(&image), &visible, 1, true),
+        (Some(&image), &hidden, 1, true),
+        (Some(&image), &hidden, 0, false),
+        (Some(&image), &text, 0, false),
+        (Some(&image), &visible, 2, false),
+        (Some(&image), &visible, 0, false),
+    ] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        reserve_room(&j, &r, FIRST);
+        assert!(start_room(&j, &r, FIRST, staged));
+        let result = j
+            .record_post_with_files(&r, "own", body, Some(FIRST), Some(&raw_files(raw)), NOW)
+            .unwrap();
+        let state = j
+            .finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+            .unwrap()["state"]
+            .clone();
+        assert_eq!(state == "posted", links, "{staged:?} {body} {raw}");
+        if body.get("context_state").is_some() {
+            // A withheld echo discloses only its identity, matched or not.
+            let rows = j.entries(&r, "30", 0, 50).unwrap();
+            for view in rows.iter().map(|(_, v)| v).chain([&result]) {
+                assert!(view.get("text").is_none() && view.get("attachments").is_none());
+            }
+            assert_eq!(result["context_state"], "filtered");
+        }
+    }
+}
+
+#[test]
+fn a_projected_withheld_receipt_cannot_confirm_a_standalone_attempt() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    assert!(start_room(&j, &r, FIRST, None));
+    j.record_post(&r, "own", &filtered_echo(&r, "50"), Some(FIRST), NOW)
+        .unwrap();
+    assert_eq!(
+        j.finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+            .unwrap()["state"],
+        "unknown"
+    );
+}
+
+#[test]
+fn a_filtered_echo_with_a_file_cannot_confirm_a_proactive_post() {
+    let (_dir, j, r) = setup();
+    assert!(j.offer_proactive(&r, THIRD, None, 0, NOW).unwrap());
+    assert!(matches!(
+        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
+        ProactiveReservation::Claimed { .. }
+    ));
+    assert!(matches!(
+        j.dispatch_proactive_post(&r, THIRD, 0, || NOW).unwrap(),
+        proactive::ProactiveDispatch::Ready { .. }
+    ));
+    let filtered = j
+        .record_post_with_files(
+            &r,
+            "own",
+            &filtered_echo(&r, "50"),
+            Some(THIRD),
+            Some(&raw_files(1)),
+            NOW,
+        )
+        .unwrap();
+    assert!(filtered.get("attachments").is_none() && filtered.get("text").is_none());
+    assert_eq!(
+        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
+        ProactiveReservation::Outcome(json!({"state":"pending"}))
+    );
+    j.record_post_with_files(&r, "own", &filtered_echo(&r, "51"), Some(THIRD), None, NOW)
+        .unwrap();
+    assert_eq!(
+        j.reserve_proactive(&r, THIRD, "hello", NOW).unwrap(),
+        ProactiveReservation::Outcome(json!({"state":"posted", "channel_id":"20",
+            "message_id":"51", "reply_to":null, "context_state":"filtered"}))
+    );
+}
+
+fn reply_echo(route: &Route, id: &str, parent: &str, hidden: bool) -> Value {
+    let mut echo = if hidden {
+        filtered_echo(route, id)
+    } else {
+        room_post(route, id)
+    };
+    echo["type"] = 19.into();
+    echo["reply_to"] = parent.into();
+    echo
+}
+
+#[test]
+fn an_extra_upload_cannot_confirm_a_text_reply_or_grant_a_note() {
+    for hidden in [true, false] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        assert_eq!(
+            j.reserve_context_send(&r, Some("31"), &CONTEXT, FIRST, "reply", NOW)
+                .unwrap(),
+            None
+        );
+        assert!(start_room(&j, &r, FIRST, None));
+        let mut echo = reply_echo(&r, "50", "31", hidden);
+        if !hidden {
+            echo["attachments"] = json!([raw_file("60")]);
+        }
+        let seen = j
+            .record_post_with_files(&r, "own", &echo, Some(FIRST), Some(&raw_files(1)), NOW)
+            .unwrap();
+        assert!(seen.get("attachment_sha256").is_none());
+        for source in CONTEXT {
+            assert_eq!(j.note_reply_author(&r, source, FIRST, NOW).unwrap(), None);
+        }
+        assert_eq!(
+            j.finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+                .unwrap()["state"],
+            "unknown"
+        );
+        // The genuine text-only echo still confirms the attempt.
+        let genuine = reply_echo(&r, "51", "31", hidden);
+        j.record_post_with_files(&r, "own", &genuine, Some(FIRST), None, NOW)
+            .unwrap();
+        assert_eq!(
+            j.note_reply_author(&r, "30", FIRST, NOW)
+                .unwrap()
+                .as_deref(),
+            Some("40")
+        );
+    }
+}
+
+#[test]
+fn a_staged_image_is_confirmed_only_by_its_own_metadata_even_after_restart() {
+    let wrong = |key: &str, value: Value| {
+        let mut file = raw_file("60");
+        file[key] = value;
+        file
+    };
+    let mut missing_id = raw_file("60");
+    missing_id.as_object_mut().unwrap().remove("id");
+    let mut no_size = raw_file("60");
+    no_size.as_object_mut().unwrap().remove("size");
+    let mut optional = raw_file("60");
+    for key in ["content_type", "width", "height"] {
+        optional.as_object_mut().unwrap().remove(key);
+    }
+    for hidden in [true, false] {
+        for (file, links) in [
+            (raw_file("60"), true),
+            (optional.clone(), true),
+            (
+                json!({"id":"60","filename":"notes.txt","size":1,"content_type":"text/plain"}),
+                false,
+            ),
+            (wrong("filename", "image.jpg".into()), false),
+            (wrong("size", 71.into()), false),
+            (wrong("content_type", "image/jpeg".into()), false),
+            (wrong("width", 9.into()), false),
+            (wrong("height", 7.into()), false),
+            (wrong("id", "060".into()), false),
+            (missing_id.clone(), false),
+            (no_size.clone(), false),
+        ] {
+            let (dir, j, r) = setup();
+            admit(&j, &r);
+            reserve_room(&j, &r, FIRST);
+            assert!(start_room(&j, &r, FIRST, Some(&upload())));
+            drop(j);
+            let j = Journal::open(&dir.path().join("state")).unwrap();
+            let mut echo = if hidden {
+                filtered_echo(&r, "50")
+            } else {
+                room_post(&r, "50")
+            };
+            if !hidden {
+                echo["attachments"] = json!([file]);
+            }
+            let raw = json!([file]);
+            j.record_post_with_files(&r, "own", &echo, Some(FIRST), Some(&raw), NOW)
+                .unwrap();
+            // Recovery through either source shows the digest only with its proof.
+            for source in CONTEXT {
+                let rows = j.entries(&r, source, 0, 50).unwrap();
+                let linked = rows.iter().find(|(_, v)| v["send_id"] == FIRST).unwrap();
+                assert_eq!(linked.1["state"] == "posted", links, "{file} {hidden}");
+                // The attempt keeps its own digest either way.
+                assert!(linked.1.get("attachment_sha256").is_some());
+                assert_eq!(linked.1.get("message_id").is_some(), links);
+                if hidden {
+                    assert!(rows.iter().all(|(_, v)| v.get("attachments").is_none()
+                        && v.get("filename").is_none()
+                        && v.get("text").is_none()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_version_five_image_attempt_keeps_only_its_count_and_id_evidence() {
+    for (raw, links) in [
+        (json!([{"id":"60","filename":"image.png"}]), true),
+        (
+            json!([{"id":"60","filename":"image.jpg","content_type":"image/jpeg"}]),
+            true,
+        ),
+        (
+            json!([{"id":"60","filename":"image.png","content_type":"image/png","size":9}]),
+            true,
+        ),
+        (json!([{"id":"60","filename":"anything.bin"}]), false),
+        (
+            json!([{"id":"60","filename":"image.jpg","content_type":"image/png"}]),
+            false,
+        ),
+        (
+            json!([{"id":"60","filename":"image.png","content_type":"text/plain"}]),
+            false,
+        ),
+        (json!([{"filename":"image.png"}]), false),
+        (raw_files(2), false),
+        (json!([]), false),
+        (Value::Null, false),
+    ] {
+        let (dir, j, r) = setup();
+        admit(&j, &r);
+        reserve_room(&j, &r, FIRST);
+        assert!(start_room(&j, &r, FIRST, Some(&upload())));
+        // Recreate a version 5 started image attempt, which had no metadata.
+        j.db()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE outbound_entries DROP COLUMN attachment_meta; PRAGMA user_version=5;",
+            )
+            .unwrap();
+        drop(j);
+        let j = Journal::open(&dir.path().join("state")).unwrap();
+        j.record_post_with_files(
+            &r,
+            "own",
+            &filtered_echo(&r, "50"),
+            Some(FIRST),
+            Some(&raw),
+            NOW,
+        )
+        .unwrap();
+        let row = &j.entries(&r, "31", 0, 50).unwrap()[0].1;
+        assert_eq!(row["state"] == "posted", links, "{raw}");
+        assert_eq!(row["attachment_sha256"], "07".repeat(32));
+    }
+}
+
+#[test]
+fn a_rate_limited_retry_cannot_swap_the_staged_upload() {
+    let (_dir, j, r) = setup();
+    admit(&j, &r);
+    reserve_room(&j, &r, FIRST);
+    assert!(start_room(&j, &r, FIRST, Some(&upload())));
+    assert!(j.post_rejected(&r, FIRST, NOW).unwrap());
+    let mut bytes = upload();
+    bytes.sha256 = [8; 32];
+    let mut resized = upload();
+    resized.file.width += 1;
+    for other in [None, Some(&bytes), Some(&resized)] {
+        assert!(!start_room(&j, &r, FIRST, other));
+    }
+    assert!(start_room(&j, &r, FIRST, Some(&upload())));
+}
+
+#[test]
+fn a_null_raw_upload_list_confirms_nothing() {
+    for reply in [false, true] {
+        let (_dir, j, r) = setup();
+        admit(&j, &r);
+        let parent = reply.then_some("31");
+        j.reserve_context_send(&r, parent, &CONTEXT, FIRST, "text", NOW)
+            .unwrap();
+        assert!(start_room(&j, &r, FIRST, None));
+        let echo = match parent {
+            Some(parent) => reply_echo(&r, "50", parent, true),
+            None => filtered_echo(&r, "50"),
+        };
+        j.record_post_with_files(&r, "own", &echo, Some(FIRST), Some(&Value::Null), NOW)
+            .unwrap();
+        assert_eq!(
+            j.finish_send(&r, FIRST, &json!({"state":"unknown"}), NOW)
+                .unwrap()["state"],
+            "unknown"
+        );
+    }
+}

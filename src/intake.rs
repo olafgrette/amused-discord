@@ -357,8 +357,15 @@ impl Intake<'_> {
             .map(|uuid| uuid.to_string());
         let revision =
             author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&self.route.guild_id));
-        self.journal
-            .record_post(self.route, &revision, body, send_id.as_deref(), self.now)?;
+        self.journal.record_post_with_files(
+            self.route,
+            &revision,
+            body,
+            send_id.as_deref(),
+            // The raw list, not the possibly filtered projection, proves uploads.
+            raw.get("attachments"),
+            self.now,
+        )?;
         Ok(())
     }
 

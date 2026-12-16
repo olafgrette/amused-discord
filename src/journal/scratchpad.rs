@@ -182,12 +182,15 @@ fn reply_author(
     parent: &str,
     send: &str,
 ) -> Result<Option<String>> {
-    // A passive post has no linked attempt. Standalone posts have no parent.
+    // A passive post has no linked attempt. A proactive post cites no source.
+    // An ordinary post can cite the source with or without a Discord reference.
     Ok(tx.query_row(
         "SELECT p.author_id FROM outbound_entries a JOIN outbound_entries p ON p.position=a.receipt_position
-         WHERE a.send_id=?1 AND a.guild_id=?2 AND a.channel_id=?3 AND a.session_id=?4 AND a.parent=?5
+         JOIN outbound_context c ON c.position=a.position AND c.message_id=?5
+         WHERE a.send_id=?1 AND a.guild_id=?2 AND a.channel_id=?3 AND a.session_id=?4
             AND a.state='posted' AND a.post_started=1 AND p.message_id IS NOT NULL
-            AND (p.guild_id,p.channel_id,p.session_id,p.parent)=(a.guild_id,a.channel_id,a.session_id,a.parent)",
+            AND (p.guild_id,p.channel_id,p.session_id)=(a.guild_id,a.channel_id,a.session_id)
+            AND p.parent IS a.parent",
         params![send, route.guild_id, route.channel_id, route.session_id.to_string(), parent],
         |row| row.get(0),
     ).optional()?)

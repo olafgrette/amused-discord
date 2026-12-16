@@ -158,7 +158,7 @@ impl Discord {
                 };
                 if let Some(raw) = attempt.post(request, deadline, Some(expires_at)).await? {
                     let body = self
-                        .confirm_post(&raw, route, &access.bot, None, &nonce)
+                        .confirm_proactive(&raw, route, &access.bot, &nonce)
                         .ok_or_else(|| Failure::Unavailable.response())?;
                     return attempt.record(&raw, None, &body);
                 }
@@ -169,27 +169,55 @@ impl Discord {
         attempt.settle(result)
     }
 
+    /// A room image cannot confirm a text-only opportunity.
+    pub(super) fn confirm_proactive(
+        &self,
+        raw: &Value,
+        route: &Route,
+        bot: &str,
+        nonce: &str,
+    ) -> Option<Value> {
+        Self::is_standalone_text_post(raw)
+            .then(|| self.confirm_post(raw, route, bot, None, nonce))
+            .flatten()
+    }
+
     pub(crate) fn is_standalone_text_post(raw: &Value) -> bool {
+        Self::standalone(raw, 0)
+    }
+
+    /// A room post carries nonblank text, one upload, or both. Callers that
+    /// sent text only must still require the text-only shape.
+    pub(crate) fn is_standalone_post(raw: &Value) -> bool {
+        Self::standalone(raw, 0) || Self::standalone(raw, 1)
+    }
+
+    fn standalone(raw: &Value, files: usize) -> bool {
         const CROSSPOST_OR_SNAPSHOT: u64 = 1 | 2 | (1 << 14);
+        let attachments = match raw.get("attachments") {
+            None => Some(&[][..]),
+            Some(value) => value.as_array().map(Vec::as_slice),
+        };
         raw["type"] == 0
             && raw["content"]
                 .as_str()
-                .is_some_and(|text| !text.trim().is_empty())
+                .is_some_and(|text| files > 0 || !text.trim().is_empty())
+            && attachments.is_some_and(|list| {
+                list.len() == files
+                    && list
+                        .iter()
+                        .all(|file| file["id"].as_str().is_some_and(valid_id))
+            })
             && raw["author"].get("bot").is_none_or(|flag| flag == true)
             && raw["message_reference"].is_null()
             && raw["referenced_message"].is_null()
             && raw["poll"].is_null()
-            && [
-                "message_snapshots",
-                "attachments",
-                "components",
-                "sticker_items",
-            ]
-            .iter()
-            .all(|key| {
-                raw.get(key)
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-            })
+            && ["message_snapshots", "components", "sticker_items"]
+                .iter()
+                .all(|key| {
+                    raw.get(key)
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+                })
             && raw
                 .get("flags")
                 .is_none_or(|v| v.as_u64().is_some_and(|f| f & CROSSPOST_OR_SNAPSHOT == 0))

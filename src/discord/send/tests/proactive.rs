@@ -412,7 +412,7 @@ async fn filtered_arguments_and_malformed_receipts_stay_private() {
         raw[key] = value;
         assert!(
             f.discord
-                .confirm_post(&raw, f.route(), "42", None, NONCE)
+                .confirm_proactive(&raw, f.route(), "42", NONCE)
                 .is_none(),
             "{key}"
         );

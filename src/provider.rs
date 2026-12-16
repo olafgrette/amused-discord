@@ -81,19 +81,22 @@ fn catalog() -> ProviderDescription {
             ),
         ),
     ]);
-    let draft = BTreeMap::from([
+    let send_ids = BTreeMap::from([
         ("channel_id".into(), channel.clone()),
-        ("reply_to".into(), parent),
         (
             "send_id".into(),
-            ParamSpec::new("string", "Stable UUID for this logical reply."),
+            ParamSpec::new(
+                "string",
+                "Stable UUID for one Discord post. Give each follow-up a new UUID.",
+            ),
         ),
     ]);
     let mut scratchpad = CommandSpec::new(
-        "Add, pin or resolve one local note after a confirmed reply to the cited live human message.",
+        "Add, pin or resolve a local note after a confirmed send grounded in the cited human message.",
     );
-    scratchpad.required = draft.clone();
+    scratchpad.required = send_ids.clone();
     scratchpad.required.extend([
+        ("reply_to".into(), parent),
         (
             "note_id".into(),
             ParamSpec::new("string", "Stable caller-chosen UUID for this note."),
@@ -127,16 +130,30 @@ fn catalog() -> ProviderDescription {
         ),
     ]);
     let mut send = CommandSpec::new(
-        "Post one reply with text, one PNG or JPEG, or both. Look up an uncertain result with discord.read and reply_to.",
+        "Post to the room or reply to a person using recent live conversation. Supply context_message_ids, reply_to, or both. Follow-ups can reuse the same human context.",
     );
-    send.required = draft;
+    send.required = send_ids;
     send.optional = BTreeMap::from([
+        (
+            "reply_to".into(),
+            ParamSpec::new(
+                "string",
+                "Attach a Discord reply to this human message. Omit to address the room. If context_message_ids is supplied, it must include this ID.",
+            ),
+        ),
+        (
+            "context_message_ids".into(),
+            ParamSpec::new(
+                "array",
+                "One to 50 distinct live human message IDs in this channel. Defaults to the single reply_to ID.",
+            ),
+        ),
         ("text".into(), text.clone()),
         (
             "source".into(),
             ParamSpec::new(
                 "object",
-                "Image source with vm_path under workspace/amused-discord/outbox/<channel_id>/<reply_to>/.",
+                "Image source with vm_path under workspace/amused-discord/outbox/<channel_id>/<message_id>/. Use reply_to or, for a room post, the newest cited ID.",
             ),
         ),
     ]);

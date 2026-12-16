@@ -76,7 +76,9 @@ class DiscordPeer:
         self.attach_checked = asyncio.Event()
         self.messages = {}
         self.before_fetch = {}
+        self.bot_id = "42"
         self.posts = []
+        self.post_payloads = []
         self.typing_pulses = []
         self.last_pulse_at = None
         self.pulsed = asyncio.Event()
@@ -96,7 +98,7 @@ class DiscordPeer:
         self.seq = 1
         origin = f"ws://127.0.0.1:{ws.local_address[1]}"
         await ws.send(json.dumps({"op": 0, "s": 1, "t": "READY", "d": {
-            "session_id": "fixture", "resume_gateway_url": origin, "user": {"id": "42"},
+            "session_id": "fixture", "resume_gateway_url": origin, "user": {"id": self.bot_id},
         }}))
         await self.connected.put(ws)
         try:
@@ -161,12 +163,12 @@ class DiscordPeer:
                 self.access_gate = None
                 entered.set()
                 await asyncio.wait_for(release.wait(), 6)
-            body = {"bot": {"id": "42"}, "flags": 1 << 19}
+            body = {"bot": {"id": self.bot_id}, "flags": 1 << 19}
         elif path.split("/")[:2] == ["", "channels"] and path.split("/")[2] in self.sessions:
             channel = path.split("/")[2]
             if path == f"/channels/{channel}":
                 body = {"id": channel, "guild_id": "8000", "type": 0}
-            elif path == f"/channels/{channel}/permissions/member/42":
+            elif path == f"/channels/{channel}/permissions/member/{self.bot_id}":
                 permissions = 1 << 10 | 1 << 11 | 1 << 15 | 1 << 16
                 if channel in self.no_attach:
                     permissions &= ~(1 << 15)
@@ -203,19 +205,18 @@ class DiscordPeer:
             elif path == f"/channels/{channel}/messages" and method == "POST":
                 assert payload["enforce_nonce"]
                 assert payload["allowed_mentions"]["parse"] == [] and not payload["allowed_mentions"].get("replied_user", False)
+                assert payload["flags"] & (1 << 12)
                 msg_id = str(1 + max(int(key[1]) for key in self.messages))
-                body = dict(id=msg_id, channel_id=channel, guild_id="8000", author={"id": "42", "bot": True},
+                body = dict(id=msg_id, channel_id=channel, guild_id="8000", author={"id": self.bot_id, "bot": True},
                             content=payload.get("content", ""), type=0, nonce=payload["nonce"],
                             edited_timestamp=None, mentions=[], attachments=[], embeds=[],
                             timestamp=datetime.now(timezone.utc).isoformat())
                 if "message_reference" in payload:
                     ref = payload["message_reference"]
-                    assert ref["fail_if_not_exists"]
+                    assert isinstance(ref, dict) and ref["fail_if_not_exists"]
                     parent = self.messages[channel, ref["message_id"]]
                     body.update(type=19, message_reference={"channel_id": channel, "message_id": parent["id"]},
                                 referenced_message=parent)
-                else:
-                    assert payload["flags"] & (1 << 12) and attachment is None
                 if attachment is not None:
                     data = attachment.get_payload(decode=True)
                     self.uploads.append(data)
@@ -224,6 +225,7 @@ class DiscordPeer:
                                             "size": len(data), "width": 2, "height": 1}]
                 self.messages[channel, msg_id] = body
                 self.posts.append(body.copy())
+                self.post_payloads.append(payload.copy())
                 if self.lose_post_response:
                     self.lose_post_response = False
                     writer.close()
@@ -327,7 +329,11 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_channel_activity_typing(self):
         await self.run_fixture(activity=True)
 
-    async def run_fixture(self, proactive=(), *, cooldowns=None, check_priority=False, scratchpad=False, activity=False):
+    async def test_contextual_send_and_followups(self):
+        await self.run_fixture(contextual=True)
+
+    async def run_fixture(self, proactive=(), *, cooldowns=None, check_priority=False, scratchpad=False, activity=False,
+                          contextual=False):
         binary = await asyncio.to_thread(test_binary)
         # A single pinned SDK connection supports 32 chat subscriptions.
         channels = map(str, range(8100, 8133)) if activity else proactive
@@ -352,9 +358,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 env = dict(os.environ, DISCORD_TEST_ROOT=tmp,
                            DISCORD_TEST_HTTP_PORT=str(rest.sockets[0].getsockname()[1]),
                            DISCORD_TEST_WS=f"ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}")
-                await self.exercise(binary, env, root, peer, proactive, check_priority, scratchpad, activity)
+                await self.exercise(binary, env, root, peer, proactive, check_priority, scratchpad, activity, contextual)
 
-    async def exercise(self, binary, env, root, peer, proactive, check_priority, scratchpad, activity):
+    async def exercise(self, binary, env, root, peer, proactive, check_priority, scratchpad, activity, contextual):
         host = Host(root)
         shell = ShellCommands(host.providers)
         api = OperatorAPI(host)
@@ -505,6 +511,12 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
                 self.assertEqual(set(host.providers.commands()), COMMANDS)
                 self.assertEqual(set(shell.specs()), COMMANDS | {"system.run"})
+                send = host.providers.commands()["discord.send"]
+                self.assertEqual({k: v["type"] for k, v in send["required"].items()},
+                                 {"channel_id": "string", "send_id": "string"})
+                self.assertEqual({k: v["type"] for k, v in send["optional"].items()},
+                                 {"reply_to": "string", "context_message_ids": "array",
+                                  "text": "string", "source": "object"})
                 post = host.providers.commands()["discord.post_proactive"]
                 self.assertEqual({k: v["type"] for k, v in post["required"].items()},
                                  {"channel_id": "string", "opportunity_id": "string", "text": "string"})
@@ -585,6 +597,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 async with process() as (ws, _):
                     with closing(sqlite3.connect(root / "state/journal.sqlite3")) as db:
                         await self.exercise_scratchpad(db, ws, peer, broker, chats, message, invoke)
+                return
+            if contextual:
+                database = root / "state/journal.sqlite3"
+                await self.exercise_contextual(process, database, peer, broker, chats, epoch, invoke, vm_files, vm_reads)
                 return
             if proactive:
                 database = root / "state/journal.sqlite3"
@@ -1536,14 +1552,33 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             args = dict(channel_id=channel, opportunity_id=str(opportunity), text="any plans for tomorrow?")
             self.assertEqual(await invoke("post_proactive", **(args | {"channel_id": "8101"})),
                              {"state": "refused", "reason": "forbidden"})
+            # Quiet proactive stays independent of contextual sends: a proactive
+            # UUID cannot be consumed by discord.send and stale history cannot open authority.
+            old_channel_id = next(msg_id for (ch, msg_id) in peer.messages if ch == channel)
+            self.assertEqual(
+                await invoke("send", channel_id=channel, context_message_ids=[old_channel_id],
+                             send_id=str(opportunity), text="hijack proactive"),
+                {"state": "refused", "reason": "invalid"},
+            )
+            self.assertEqual(
+                await invoke("send", channel_id=channel, context_message_ids=[old_channel_id],
+                             send_id=str(UUID(int=999)), text="stale history input"),
+                {"state": "refused", "reason": "unavailable"},
+            )
+            self.assertEqual(peer.posts, [])
             post = await invoke("post_proactive", **args)
             self.assertEqual((post["state"], post["text"]), ("posted", args["text"]))
+            self.assertIn("reply_to", post)
+            self.assertIsNone(post["reply_to"])
             again = await invoke("post_proactive", **args)
             self.assertEqual((again["state"], again["message_id"]), ("posted", post["message_id"]))
             self.assertEqual(len(peer.posts), 1)
             own = peer.posts[0]
             self.assertEqual((own["type"], own["channel_id"], own["nonce"]),
                              (0, channel, urlsafe_b64encode(opportunity.bytes).decode().rstrip("=")))
+            self.assertEqual(own["attachments"], [])
+            self.assertNotIn("message_reference", own)
+            self.assertNotIn("message_reference", peer.post_payloads[0])
             await peer.create(ws, own)
             echo = await chats.get()
             self.assertEqual((echo["event"], echo["message_id"], echo.get("reply_to"), echo["text"]),
@@ -1573,6 +1608,520 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             while not peer.latest_checks.empty():
                 self.assertIn(peer.latest_checks.get_nowait(), (channel, default_channel))
         return args, post["message_id"]
+
+    async def exercise_contextual(self, process, database, peer, broker, chats, epoch, invoke, vm_files, vm_reads):
+        def nonce_of(send_id):
+            return urlsafe_b64encode(UUID(send_id).bytes).decode().rstrip("=")
+
+        def next_human(author_id, text, *, mentions=None, reply_parent=None):
+            next_id = max([epoch + 700] + [int(key[1]) for key in peer.messages]) + 1
+            msg = {
+                "id": str(next_id), "channel_id": "8100", "guild_id": "8000", "type": 0,
+                "author": {"id": author_id, "username": f"user-{author_id}"}, "content": text,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "mentions": [{"id": peer.bot_id}] if mentions is None else mentions,
+            }
+            if reply_parent is not None:
+                msg.update(
+                    type=19,
+                    message_reference={"type": 0, "channel_id": "8100", "message_id": reply_parent["id"]},
+                    referenced_message=reply_parent,
+                )
+            return msg
+
+        async def deliver(ws, raw):
+            await peer.create(ws, raw)
+            envelope = await asyncio.wait_for(chats.get(), 6)
+            self.assertEqual(envelope["message_id"], raw["id"])
+            return envelope
+
+        async def read_recovery(reply_to):
+            page = await invoke("read", channel_id="8100", reply_to=reply_to, limit=2)
+            self.assertIn("trigger", page)
+            trigger = page["trigger"]
+            entries = page["entries"].copy()
+            while page["next_cursor"]:
+                page = await invoke("read", channel_id="8100", reply_to=reply_to, limit=2, cursor=page["next_cursor"])
+                self.assertNotIn("trigger", page)
+                entries.extend(page["entries"])
+            return trigger, entries
+
+        async def expect_posted(ws, result, expected_text, expected_reply_to, send_id, expected_count):
+            self.assertEqual(result["state"], "posted", result)
+            self.assertEqual((result["channel_id"], result["text"]), ("8100", expected_text))
+            self.assertIn("reply_to", result)
+            self.assertEqual(result["reply_to"], expected_reply_to)
+            self.assertEqual(len(peer.posts), expected_count)
+            own = peer.posts[-1]
+            payload = peer.post_payloads[-1]
+            self.assertEqual(result["message_id"], own["id"])
+            expected_nonce = nonce_of(send_id)
+            self.assertEqual((own["nonce"], payload["nonce"]), (expected_nonce, expected_nonce))
+            if expected_reply_to is None:
+                self.assertEqual(own["type"], 0)
+                self.assertNotIn("message_reference", own)
+                self.assertNotIn("message_reference", payload)
+            else:
+                self.assertEqual(own["type"], 19)
+                self.assertEqual(own["message_reference"]["message_id"], expected_reply_to)
+                self.assertEqual(payload["message_reference"]["message_id"], expected_reply_to)
+            echo = await asyncio.wait_for(chats.get(), 6)
+            self.assertEqual((echo["event"], echo["message_id"], echo["text"]), ("posted", own["id"], expected_text))
+            self.assertIn("reply_to", echo)
+            self.assertEqual(echo["reply_to"], expected_reply_to)
+            self.assertNotIn("scratchpad", echo)
+            await peer.create(ws, own)
+            return own, echo
+
+        # Seed a 20-minute-old history-only message that was never admitted live.
+        old_ms = int(time.time() * 1000) - 20 * 60 * 1000
+        hist_only = {
+            "id": str(((old_ms - 1420070400000) << 22) + 700),
+            "channel_id": "8100", "guild_id": "8000", "type": 0,
+            "author": {"id": "8300", "username": "user-8300"},
+            "content": "Old history message.",
+            "timestamp": datetime.fromtimestamp(old_ms / 1000, timezone.utc).isoformat(),
+            "mentions": [],
+        }
+        peer.messages["8100", hist_only["id"]] = hist_only
+
+        part1_id = str(UUID(int=710))
+        part1_text = "Part 1: 14:00 UTC works once CI finishes."
+        restart_lost_id = str(UUID(int=760))
+        restart_lost_text = "Lost HTTP across restart."
+
+        async with process() as (ws, _):
+            with closing(sqlite3.connect(database, timeout=5, isolation_level=None)) as db:
+                async with broker(wait_for_gate=False):
+                    history = await invoke("read", channel_id="8100", limit=10)
+                    self.assertEqual([m["message_id"] for m in history["messages"]], [hist_only["id"]])
+
+                    other_bot = dict(next_human("8309", "Automated build update.", mentions=[]),
+                                     author={"id": "8309", "username": "ci-bot", "bot": True})
+                    await deliver(ws, other_bot)
+                    secret_msg = next_human("8300", "private-fixture")
+                    await peer.create(ws, secret_msg)
+                    alice = next_human("8300", "Should we deploy at 14:00 UTC?")
+                    await deliver(ws, alice)
+                    bob = next_human("8301", "Works for me if CI is green.", mentions=[])
+                    await deliver(ws, bob)
+
+                    # Invalid contextual arguments and stale/non-admitted inputs cannot open authority.
+                    for idx, bad_args in enumerate([
+                        dict(text="missing context"),
+                        dict(context_message_ids=[], text="empty context"),
+                        dict(reply_to=None, context_message_ids=[alice["id"]], text="null reply_to"),
+                        dict(context_message_ids=None, reply_to=alice["id"], text="null context"),
+                        dict(context_message_ids=[alice["id"], alice["id"]], text="duplicate IDs"),
+                        dict(reply_to=alice["id"], context_message_ids=[bob["id"]], text="reply outside context"),
+                        dict(context_message_ids=[str(epoch + 100 + i) for i in range(51)], text="over 50 IDs"),
+                    ], start=7001):
+                        self.assertEqual(
+                            await invoke("send", channel_id="8100", send_id=str(UUID(int=idx)), **bad_args),
+                            {"state": "refused", "reason": "invalid"},
+                        )
+                    for idx, bad_ctx in enumerate([
+                        [hist_only["id"]],
+                        [alice["id"], hist_only["id"]],
+                        [other_bot["id"]],
+                        [secret_msg["id"]],
+                    ], start=7020):
+                        self.assertEqual(
+                            await invoke("send", channel_id="8100", context_message_ids=bad_ctx,
+                                         send_id=str(UUID(int=idx)), text="unadmitted source"),
+                            {"state": "refused", "reason": "unavailable"},
+                        )
+                    self.assertEqual(len(peer.posts), 0)
+
+                    # Write 1: Part 1 — 2-person room synthesis with unsorted context IDs and no reply_to.
+                    res1 = await invoke("send", channel_id="8100", context_message_ids=[bob["id"], alice["id"]],
+                                        send_id=part1_id, text=part1_text)
+                    own1, _ = await expect_posted(ws, res1, part1_text, None, part1_id, 1)
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[own1["id"]],
+                                     send_id=str(UUID(int=711)), text="citing own post"),
+                        {"state": "refused", "reason": "unavailable"},
+                    )
+                    self.assertEqual(len(peer.posts), 1)
+
+                    # Write 2: Part 2 follow-up before any new human turn (fresh UUID, same context).
+                    part2_id = str(UUID(int=712))
+                    part2_text = "Part 2: I will watch the build queue."
+                    res2 = await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                        send_id=part2_id, text=part2_text)
+                    own2, _ = await expect_posted(ws, res2, part2_text, None, part2_id, 2)
+                    self.assertNotEqual(own2["id"], own1["id"])
+
+                    # Write 3: Native Discord reply with a multi-message context set.
+                    ref_id = str(UUID(int=713))
+                    ref_text = "Noted on CI status."
+                    res3 = await invoke("send", channel_id="8100", reply_to=bob["id"],
+                                        context_message_ids=[bob["id"], alice["id"]], send_id=ref_id, text=ref_text)
+                    own3, _ = await expect_posted(ws, res3, ref_text, bob["id"], ref_id, 3)
+
+                    # Set-normalized retry and conflict detection.
+                    replay1 = await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                           send_id=part1_id, text=part1_text)
+                    self.assertEqual((replay1["state"], replay1["message_id"], replay1["text"]),
+                                     ("posted", own1["id"], part1_text))
+                    self.assertIn("reply_to", replay1)
+                    self.assertIsNone(replay1["reply_to"])
+                    replay3 = await invoke("send", channel_id="8100", reply_to=bob["id"],
+                                           context_message_ids=[alice["id"], bob["id"]], send_id=ref_id, text=ref_text)
+                    self.assertEqual((replay3["state"], replay3["message_id"], replay3["reply_to"]),
+                                     ("posted", own3["id"], bob["id"]))
+                    for conflict in [
+                        dict(channel_id="8100", reply_to=alice["id"], context_message_ids=[alice["id"], bob["id"]],
+                             send_id=part1_id, text=part1_text),
+                        dict(channel_id="8100", context_message_ids=[alice["id"]], send_id=part1_id, text=part1_text),
+                        dict(channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                             send_id=part1_id, text="different wording"),
+                        dict(channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                             send_id=ref_id, text=ref_text),
+                    ]:
+                        self.assertEqual(await invoke("send", **conflict), {"state": "refused", "reason": "invalid"})
+                    self.assertEqual(len(peer.posts), 3)
+
+                    # Writes 4 & 5: Direct singleton keeps legacy digest whether context_message_ids is omitted or explicit.
+                    single_id = str(UUID(int=714))
+                    single_text = "Direct answer to Alice."
+                    res4 = await invoke("send", channel_id="8100", reply_to=alice["id"],
+                                        send_id=single_id, text=single_text)
+                    own4, _ = await expect_posted(ws, res4, single_text, alice["id"], single_id, 4)
+                    replay4 = await invoke("send", channel_id="8100", reply_to=alice["id"],
+                                           context_message_ids=[alice["id"]], send_id=single_id, text=single_text)
+                    self.assertEqual((replay4["state"], replay4["message_id"], replay4["reply_to"]),
+                                     ("posted", own4["id"], alice["id"]))
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[alice["id"]],
+                                     send_id=single_id, text=single_text),
+                        {"state": "refused", "reason": "invalid"},
+                    )
+                    single2_id = str(UUID(int=715))
+                    single2_text = "Direct answer to Bob."
+                    res5 = await invoke("send", channel_id="8100", reply_to=bob["id"],
+                                        context_message_ids=[bob["id"]], send_id=single2_id, text=single2_text)
+                    own5, _ = await expect_posted(ws, res5, single2_text, bob["id"], single2_id, 5)
+                    replay5 = await invoke("send", channel_id="8100", reply_to=bob["id"],
+                                           send_id=single2_id, text=single2_text)
+                    self.assertEqual((replay5["state"], replay5["message_id"], replay5["reply_to"]),
+                                     ("posted", own5["id"], bob["id"]))
+                    self.assertEqual(len(peer.posts), 5)
+
+                    # Write 6: Lost HTTP receipt on room post -> unknown -> exact nonce Gateway recovery -> read via both sources.
+                    lost_id = str(UUID(int=716))
+                    lost_text = "Lost HTTP room post."
+                    peer.lose_post_response = True
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[bob["id"], alice["id"]],
+                                     send_id=lost_id, text=lost_text),
+                        {"state": "unknown"},
+                    )
+                    self.assertEqual(len(peer.posts), 6)
+                    own6 = peer.posts[-1]
+                    self.assertEqual((own6["type"], own6["nonce"]), (0, nonce_of(lost_id)))
+                    self.assertNotIn("message_reference", own6)
+                    self.assertNotIn("message_reference", peer.post_payloads[-1])
+                    self.assertTrue(chats.empty())
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                     send_id=lost_id, text=lost_text),
+                        {"state": "unknown"},
+                    )
+                    self.assertEqual(len(peer.posts), 6)
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=alice["id"], send_id=lost_id,
+                                     note_id=str(UUID(int=7160)), action="add", kind="note", text="before confirm"),
+                        {"state": "refused", "reason": "unavailable"},
+                    )
+                    for cited in (alice["id"], bob["id"]):
+                        _, unknown_rows = await read_recovery(cited)
+                        self.assertTrue(any(r.get("send_id") == lost_id and r["state"] == "unknown" for r in unknown_rows),
+                                        unknown_rows)
+                    await peer.create(ws, own6)
+                    echo6 = await asyncio.wait_for(chats.get(), 6)
+                    self.assertEqual((echo6["event"], echo6["message_id"], echo6["text"]),
+                                     ("posted", own6["id"], lost_text))
+                    self.assertIn("reply_to", echo6)
+                    self.assertIsNone(echo6["reply_to"])
+                    settled6 = await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                            send_id=lost_id, text=lost_text)
+                    self.assertEqual((settled6["state"], settled6["message_id"], settled6["text"]),
+                                     ("posted", own6["id"], lost_text))
+                    self.assertIn("reply_to", settled6)
+                    self.assertIsNone(settled6["reply_to"])
+                    self.assertEqual(len(peer.posts), 6)
+
+                    alice_trigger, alice_entries = await read_recovery(alice["id"])
+                    bob_trigger, bob_entries = await read_recovery(bob["id"])
+                    self.assertEqual((alice_trigger["state"], alice_trigger["message_id"]), ("active", alice["id"]))
+                    self.assertEqual((bob_trigger["state"], bob_trigger["message_id"]), ("active", bob["id"]))
+                    alice_by_send = {row["send_id"]: row for row in alice_entries if "send_id" in row}
+                    bob_by_send = {row["send_id"]: row for row in bob_entries if "send_id" in row}
+                    for sid, expected_mid, expected_parent in [
+                        (part1_id, own1["id"], None),
+                        (part2_id, own2["id"], None),
+                        (ref_id, own3["id"], bob["id"]),
+                        (lost_id, own6["id"], None),
+                    ]:
+                        for table in (alice_by_send, bob_by_send):
+                            self.assertIn(sid, table)
+                            row = table[sid]
+                            self.assertEqual((row["state"], row["message_id"]), ("posted", expected_mid))
+                            self.assertIn("reply_to", row)
+                            self.assertEqual(row["reply_to"], expected_parent)
+                    self.assertEqual(alice_by_send[single_id]["message_id"], own4["id"])
+                    self.assertNotIn(single2_id, alice_by_send)
+                    self.assertEqual(bob_by_send[single2_id]["message_id"], own5["id"])
+                    self.assertNotIn(single_id, bob_by_send)
+
+                    # Writes 7 & 8: Contextual outbox image scoping (newest context ID for room, reply_to for referenced).
+                    picture = test_png()
+                    bad_room_path = f"workspace/amused-discord/outbox/8100/{alice['id']}/wrong.png"
+                    vm_files[bad_room_path] = picture
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[bob["id"], alice["id"]],
+                                     send_id=str(UUID(int=717)), source={"vm_path": bad_room_path}),
+                        {"state": "refused", "reason": "invalid"},
+                    )
+                    self.assertEqual(vm_reads.count(bad_room_path), 0)
+                    room_img_path = f"workspace/amused-discord/outbox/8100/{bob['id']}/room.png"
+                    vm_files[room_img_path] = picture
+                    room_img_id = str(UUID(int=718))
+                    res7 = await invoke("send", channel_id="8100", context_message_ids=[bob["id"], alice["id"]],
+                                        send_id=room_img_id, text="Room chart", source={"vm_path": room_img_path})
+                    own7, echo7 = await expect_posted(ws, res7, "Room chart", None, room_img_id, 7)
+                    self.assertEqual((res7["attachments"][0]["id"], echo7["attachments"][0]["id"]), ("8602", "8602"))
+                    self.assertEqual(peer.uploads[-1], picture)
+                    self.assertEqual(vm_reads.count(room_img_path), 1)
+                    del vm_files[room_img_path]
+                    replay7 = await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                           send_id=room_img_id, text="Room chart", source={"vm_path": room_img_path})
+                    self.assertEqual((replay7["state"], replay7["message_id"]), ("posted", own7["id"]))
+                    self.assertEqual(vm_reads.count(room_img_path), 1)
+                    _, img_rows = await read_recovery(alice["id"])
+                    self.assertTrue(
+                        any(r.get("send_id") == room_img_id and r.get("attachment_sha256") == sha256(picture).hexdigest()
+                            for r in img_rows),
+                        img_rows,
+                    )
+                    bad_ref_path = f"workspace/amused-discord/outbox/8100/{bob['id']}/wrong-ref.png"
+                    vm_files[bad_ref_path] = picture
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", reply_to=alice["id"],
+                                     context_message_ids=[alice["id"], bob["id"]],
+                                     send_id=str(UUID(int=7180)), source={"vm_path": bad_ref_path}),
+                        {"state": "refused", "reason": "invalid"},
+                    )
+                    self.assertEqual(vm_reads.count(bad_ref_path), 0)
+                    ref_img_path = f"workspace/amused-discord/outbox/8100/{alice['id']}/ref.png"
+                    vm_files[ref_img_path] = picture
+                    ref_img_id = str(UUID(int=719))
+                    res8 = await invoke("send", channel_id="8100", reply_to=alice["id"],
+                                        context_message_ids=[alice["id"], bob["id"]],
+                                        send_id=ref_img_id, source={"vm_path": ref_img_path})
+                    own8, echo8 = await expect_posted(ws, res8, "", alice["id"], ref_img_id, 8)
+                    self.assertEqual((len(peer.uploads), echo8["attachments"][0]["id"]), (2, "8602"))
+                    self.assertEqual(vm_reads.count(ref_img_path), 1)
+
+                    # Scratchpad notes grounded in any explicitly cited human source of confirmed room post part1_id.
+                    note_alice_id = str(UUID(int=721))
+                    note_bob_id = str(UUID(int=722))
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=alice["id"], send_id=part1_id,
+                                     note_id=note_alice_id, action="add", kind="decision",
+                                     text="Deploy at 14:00 UTC once CI is green."),
+                        {"state": "added", "note_id": note_alice_id},
+                    )
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=bob["id"], send_id=part1_id,
+                                     note_id=note_bob_id, action="add", kind="note",
+                                     text="Watching CI before deploy.", person_id="8301"),
+                        {"state": "added", "note_id": note_bob_id},
+                    )
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=alice["id"], send_id=part1_id,
+                                     note_id=str(UUID(int=723)), action="add", kind="note",
+                                     text="Wrong author for alice", person_id="8301"),
+                        {"state": "refused", "reason": "forbidden"},
+                    )
+                    peer.bot_id = "43"
+                    try:
+                        self.assertEqual(
+                            await invoke("scratchpad", channel_id="8100", reply_to=alice["id"], send_id=part1_id,
+                                         note_id=str(UUID(int=724)), action="add", kind="note",
+                                         text="Wrong bot identity"),
+                            {"state": "refused", "reason": "forbidden"},
+                        )
+                    finally:
+                        peer.bot_id = "42"
+
+                    # Write 9: Unrelated chatter passes without staling [alice, bob] and cannot borrow part1_id for notes.
+                    charlie = next_human("8302", "Unrelated chatter in the room.", mentions=[])
+                    charlie_env = await deliver(ws, charlie)
+                    self.assertEqual([n["note_id"] for n in charlie_env["scratchpad"]], [note_alice_id])
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=charlie["id"], send_id=part1_id,
+                                     note_id=str(UUID(int=725)), action="add", kind="note", text="Uncited source"),
+                        {"state": "refused", "reason": "unavailable"},
+                    )
+                    pass_id = str(UUID(int=726))
+                    pass_text = "Unrelated chatter did not stale us."
+                    res9 = await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                        send_id=pass_id, text=pass_text)
+                    await expect_posted(ws, res9, pass_text, None, pass_id, 9)
+
+                    # Stale on an unconsidered material new human message, then resubmission.
+                    bob2 = next_human("8301", "Actually wait, move deploy to 14:15 UTC.", mentions=[])
+                    bob2_env = await deliver(ws, bob2)
+                    self.assertEqual({n["note_id"] for n in bob2_env["scratchpad"]}, {note_alice_id, note_bob_id})
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob["id"]],
+                                     send_id=str(UUID(int=731)), text="Still aiming for 14:00 UTC."),
+                        {"state": "refused", "reason": "stale", "message_ids": [bob2["id"]]},
+                    )
+                    self.assertEqual(len(peer.posts), 9)
+
+                    # Write 10: Resubmit with fresh UUID citing [bob2, alice, bob].
+                    resub1_id = str(UUID(int=732))
+                    resub1_text = "Updated: aiming for 14:15 UTC."
+                    res10 = await invoke("send", channel_id="8100",
+                                         context_message_ids=[bob2["id"], alice["id"], bob["id"]],
+                                         send_id=resub1_id, text=resub1_text)
+                    own10, _ = await expect_posted(ws, res10, resub1_text, None, resub1_id, 10)
+                    _, bob2_rows = await read_recovery(bob2["id"])
+                    self.assertTrue(any(r.get("send_id") == resub1_id and r.get("message_id") == own10["id"]
+                                        for r in bob2_rows), bob2_rows)
+
+                    # A third party replying directly to a cited source also stales until cited.
+                    charlie_reply = next_human("8302", "Wait, I also have a blocker.", mentions=[], reply_parent=alice)
+                    await deliver(ws, charlie_reply)
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100",
+                                     context_message_ids=[alice["id"], bob["id"], bob2["id"]],
+                                     send_id=str(UUID(int=736)), text="Ignoring Charlie."),
+                        {"state": "refused", "reason": "stale", "message_ids": [charlie_reply["id"]]},
+                    )
+                    self.assertEqual(len(peer.posts), 10)
+
+                    # Write 11: Resubmit citing the third-party reply too.
+                    resub2_id = str(UUID(int=737))
+                    resub2_text = "Pausing for Charlie's blocker too."
+                    res11 = await invoke("send", channel_id="8100",
+                                         context_message_ids=[charlie_reply["id"], bob2["id"], bob["id"], alice["id"]],
+                                         send_id=resub2_id, text=resub2_text)
+                    await expect_posted(ws, res11, resub2_text, None, resub2_id, 11)
+
+                    # Every cited source is live-checked before dispatch and before scratchpad writes.
+                    peer.messages["8100", alice["id"]] = dict(
+                        alice, content="Changed deploy time", edited_timestamp=datetime.now(timezone.utc).isoformat()
+                    )
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[alice["id"], bob2["id"]],
+                                     send_id=str(UUID(int=740)), text="using edited alice"),
+                        {"state": "refused", "reason": "stale"},
+                    )
+                    self.assertEqual(
+                        await invoke("scratchpad", channel_id="8100", reply_to=alice["id"], send_id=part1_id,
+                                     note_id=str(UUID(int=741)), action="add", kind="note", text="after alice edited"),
+                        {"state": "refused", "reason": "stale"},
+                    )
+                    del peer.messages["8100", bob["id"]]
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100", context_message_ids=[bob["id"], bob2["id"]],
+                                     send_id=str(UUID(int=742)), text="using deleted bob"),
+                        {"state": "refused", "reason": "deleted"},
+                    )
+                    self.assertEqual(len(peer.posts), 11)
+
+                    # Write 12: A prior genuine own post does not extend the 15-minute window.
+                    dave = next_human("8303", "Quick check before expiry.", mentions=[])
+                    await deliver(ws, dave)
+                    dave_p1_id = str(UUID(int=751))
+                    dave_p1_text = "Part 1 to Dave."
+                    res12 = await invoke("send", channel_id="8100", context_message_ids=[dave["id"]],
+                                         send_id=dave_p1_id, text=dave_p1_text)
+                    await expect_posted(ws, res12, dave_p1_text, None, dave_p1_id, 12)
+                    self.assertEqual(
+                        db.execute("UPDATE envelopes SET expires_at=? WHERE channel_id='8100' AND message_id=? "
+                                   "AND event='create'", (int(time.time()) - 1, dave["id"])).rowcount,
+                        1,
+                    )
+                    for idx, expired_ctx in enumerate(([dave["id"]], [dave["id"], bob2["id"]]), start=752):
+                        self.assertEqual(
+                            await invoke("send", channel_id="8100", context_message_ids=expired_ctx,
+                                         send_id=str(UUID(int=idx)), text="Part 2 after expiry."),
+                            {"state": "refused", "reason": "expired"},
+                        )
+                    self.assertEqual(len(peer.posts), 12)
+
+                    # Write 13: Uncertain contextual room post survives restart and reconciles by exact nonce.
+                    peer.lose_post_response = True
+                    self.assertEqual(
+                        await invoke("send", channel_id="8100",
+                                     context_message_ids=[bob2["id"], charlie_reply["id"]],
+                                     send_id=restart_lost_id, text=restart_lost_text),
+                        {"state": "unknown"},
+                    )
+                    self.assertEqual(len(peer.posts), 13)
+                    own13 = peer.posts[-1]
+                    self.assertEqual((own13["type"], own13["nonce"]), (0, nonce_of(restart_lost_id)))
+                    self.assertNotIn("message_reference", own13)
+                    self.assertNotIn("message_reference", peer.post_payloads[-1])
+                    self.assertEqual(db.execute("SELECT count(*) FROM proactive_offers").fetchone(), (0,))
+                    self.assertTrue(chats.empty())
+
+        # Restart and verify uncertain contextual recovery, set-normalized replay, and multi-source read lookup.
+        async with process() as (ws, _):
+            async with broker(wait_for_gate=False):
+                self.assertEqual(
+                    await invoke("send", channel_id="8100",
+                                 context_message_ids=[charlie_reply["id"], bob2["id"]],
+                                 send_id=restart_lost_id, text=restart_lost_text),
+                    {"state": "unknown"},
+                )
+                self.assertEqual(len(peer.posts), 13)
+                await peer.create(ws, own13)
+                echo13 = await asyncio.wait_for(chats.get(), 6)
+                self.assertEqual((echo13["event"], echo13["message_id"], echo13["text"]),
+                                 ("posted", own13["id"], restart_lost_text))
+                self.assertIn("reply_to", echo13)
+                self.assertIsNone(echo13["reply_to"])
+                settled13 = await invoke("send", channel_id="8100",
+                                         context_message_ids=[charlie_reply["id"], bob2["id"]],
+                                         send_id=restart_lost_id, text=restart_lost_text)
+                self.assertEqual((settled13["state"], settled13["message_id"], settled13["text"]),
+                                 ("posted", own13["id"], restart_lost_text))
+                self.assertIn("reply_to", settled13)
+                self.assertIsNone(settled13["reply_to"])
+                replayed1 = await invoke("send", channel_id="8100",
+                                         context_message_ids=[alice["id"], bob["id"]],
+                                         send_id=part1_id, text=part1_text)
+                self.assertEqual((replayed1["state"], replayed1["message_id"]), ("posted", own1["id"]))
+                self.assertEqual(len(peer.posts), 13)
+                self.assertEqual(len({post["id"] for post in peer.posts}), 13)
+                self.assertEqual(len({post["nonce"] for post in peer.posts}), 13)
+                for cited in (bob2["id"], charlie_reply["id"]):
+                    _, rows = await read_recovery(cited)
+                    match = [r for r in rows if r.get("send_id") == restart_lost_id]
+                    self.assertEqual(len(match), 1, rows)
+                    self.assertEqual((match[0]["state"], match[0]["message_id"]), ("posted", own13["id"]))
+                    self.assertIn("reply_to", match[0])
+                    self.assertIsNone(match[0]["reply_to"])
+                self.assertTrue(chats.empty())
+
+                # A new speaker replies to Muse's room post after the provider restarts.
+                question = next_human("8304", "Does that include the docs?", reply_parent=own13)
+                await deliver(ws, question)
+                context = [bob2["id"], charlie_reply["id"]]
+                stale = await invoke("send", channel_id="8100", context_message_ids=context,
+                                     send_id=str(UUID(int=770)), text="That covers it.")
+                self.assertEqual(stale, {"state": "refused", "reason": "stale", "message_ids": [question["id"]]})
+                self.assertEqual(len(peer.posts), 13)
+                answer_id = str(UUID(int=771))
+                answer = await invoke("send", channel_id="8100", context_message_ids=[*context, question["id"]],
+                                      send_id=answer_id, text="Yes, the docs are included.")
+                await expect_posted(ws, answer, "Yes, the docs are included.", None, answer_id, 14)
 
 
 if __name__ == "__main__":

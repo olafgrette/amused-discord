@@ -18,6 +18,8 @@ use crate::config::{Route, valid_id};
 mod outbound;
 pub(crate) mod proactive;
 pub(crate) mod scratchpad;
+pub(crate) use outbound::MAX_CONTEXT;
+pub use outbound::{ExpectedFile, StagedUpload};
 pub use proactive::ProactiveReservation;
 
 const LIFETIME: i64 = 15 * 60;
