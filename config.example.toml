@@ -3,7 +3,8 @@ bot_token = "REPLACE_WITH_DISCORD_BOT_TOKEN"
 owner_user_id = "8300"
 muse_skills_dir = "workspace/custom-skills"
 # Defaults to "amused-discord". Use a distinct name per bridge on a shared VM.
-# The provider also installs a companion. The -public-agents suffix is reserved.
+# The provider installs two standalone skills and names one per room.
+# The -public-agents suffix is reserved for public-only rooms with a zero limit.
 # skill_name = "discord-bridge-2"
 private_phrases = []
 

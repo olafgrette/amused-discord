@@ -642,7 +642,10 @@ impl Discord {
     async fn channel_row(&self, route: &Route, bot: &str, deadline: Instant) -> Result<Value> {
         let channel = self.channel(route, deadline).await?;
         self.history_permission(&channel, bot, deadline).await?;
-        let mut row = json!({"channel_id":route.channel_id});
+        let mut row = json!({
+            "channel_id": route.channel_id,
+            "skill_name": self.config.room_skill_name(&route.channel_id),
+        });
         self.config.stamp_policy(&route.channel_id, &mut row);
         if let Some(name) = channel["name"]
             .as_str()
@@ -665,9 +668,7 @@ impl Discord {
             None => 0,
         };
         let bot = self.bot_with_content_access(deadline).await?;
-        // Directed and scheduled posts can start without a live event header.
-        let mut page =
-            json!({"skill_name":self.config.skill_name, "channels":[], "next_cursor":null});
+        let mut page = json!({"channels":[], "next_cursor":null});
         let mut rows = vec![];
         let mut bytes = ascii_json_len(&page);
         let mut consumed = start;

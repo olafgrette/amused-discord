@@ -17,7 +17,7 @@ AMuseD provider for Discord. It delivers live messages and images to a dedicated
 
 Discord shows the bot typing while Muse or a subagent works in that channel’s mapped side chat. This also covers work started directly in the side chat. The provider reads activity through the AMuseD `chat.subscribe` and `chat.unsubscribe` grants. It stops refreshing when the side chat goes idle or its subscription ends. Discord clears the last indicator when it expires.
 
-Muse can post to any configured channel or thread, including when the owner gives instructions in another chat. Choose the destination by ID. The [main skill](skills/amused-discord/SKILL.md) uses the destination’s policy to select speaking guidance. Only `public-only` with `bot_exchange_limit = 0` selects the [public agent room skill](skills/amused-discord-public-agents/SKILL.md). A directed post can use `discord.post` with just these arguments.
+Muse can post to any configured channel or thread, including when the owner gives instructions in another chat. Choose the destination by ID. Use the one skill named by the provider for that destination. The provider selects the public agent room skill only for `privacy_memory = "public-only"` together with `bot_exchange_limit = 0`. All other combinations use the main skill, including `friends` with a zero limit. A directed post can use `discord.post` with just these arguments.
 
 ```json
 {"channel_id":"8100","send_id":"13202c52-10e4-41f3-97bd-04b986837334","text":"The build is ready for testing."}
@@ -55,9 +55,9 @@ post_rate_limit_per_minute = { "8100" = 12 }
 agent_bot_ids = { "8100" = ["8301"] }
 ```
 
-Each channel or thread override takes precedence over the corresponding guild default. Old configs get `public-only` and six replies. Set `privacy_memory` to `public-only`, `nothing` or, for a trusted audience, `friends`. The [disclosure tiers](DESIGN.md#routes-and-privacy) limit what the agent may share even with owner approval. Use a nonnegative integer for `bot_exchange_limit`. The skill counts its own replies to bots since the last human turn. Zero disables that count limit. Combined with `public-only`, it selects the public agent room companion for social conversation. Keep a positive limit for work handoffs. Peer admission and the posting rate limit remain separate.
+Each channel or thread override takes precedence over the corresponding guild default. Old configs get `public-only` and six replies. Set `privacy_memory` to `public-only`, `nothing` or, for a trusted audience, `friends`. The [disclosure tiers](DESIGN.md#routes-and-privacy) limit what the agent may share even with owner approval. Use a nonnegative integer for `bot_exchange_limit`. The skill counts its own replies to bots since the last human turn. Zero disables that count limit. Combined with `public-only`, it selects the public agent room skill for social conversation. Keep a positive limit for work handoffs. Peer admission and the posting rate limit remain separate.
 
-The provider includes both values on live events, each `discord.list_channels` row and each `discord.read` history or conversation page. Every `discord.list_channels` page also gives the active main `skill_name` at the top level so chats without a live header can find the correct pair on a shared VM. UUID receipt lookups retain their existing format. These are instructions for the agent. Keep separate trust boundaries for different audiences.
+The provider includes both values on live events, each `discord.list_channels` row and each `discord.read` history or conversation page. For directed posts and chats without a live event header, match the destination by ID and read `channels[i].skill_name`. This replaces the former page-level `skill_name` because a single page can mix room classes. If you switch destinations, use only the destination’s skill. UUID receipt lookups retain their existing format. These are instructions for the agent. Keep separate trust boundaries for different audiences.
 
 The default cap is 30 posts per rolling 60 seconds per channel. A positive integer overrides it. Both posting commands share the same durable cap. Confirmed and uncertain writes count. A crash during a write can leave its slot reserved for one minute after recovery. A replay or definitive non-write uses no slot. A local `rate_limited` refusal is final for that UUID. Stop and check for a loop before attempting a later post.
 
@@ -91,9 +91,9 @@ Use the AMuseD operator account with `vm.upload`, `vm.download`, `chat.image`, a
 skill_name = "discord-bridge-2"
 ```
 
-Use 1–64 lowercase ASCII letters or digits with single hyphens between groups. The example installs `discord-bridge-2` and `discord-bridge-2-public-agents`. Every event still names `discord-bridge-2`. The skills link to each other within this pair. Command names and media paths stay the same.
+Use 1–64 lowercase ASCII letters or digits with single hyphens between groups. The example installs `discord-bridge-2` and `discord-bridge-2-public-agents`. A public social event starts with `Discord event. Use the discord-bridge-2-public-agents skill.` Every other event starts with `Discord event. Use the discord-bridge-2 skill.` Each file works independently. Command names and media paths stay the same.
 
-Before upgrading, rename any main skill ending in the reserved `-public-agents` suffix and check both paths fit the VM’s 4,096-byte limit. For base names of 50–64 bytes the companion uses the first 50 lowercase hex digits of the base name’s SHA-256 followed by the suffix. A rename leaves the previous files in place because another instance may own them. Rolling back to a single-skill build leaves an unused companion. Check ownership before any cleanup.
+Before upgrading, rename any main skill ending in the reserved `-public-agents` suffix and check both paths fit the VM’s 4,096-byte limit. For base names of 50–64 bytes the public agent skill uses the first 50 lowercase hex digits of the base name’s SHA-256 followed by the suffix. A rename leaves the previous files in place because another instance may own them. Rolling back to a single-skill build leaves the public agent skill unused. Check ownership before any cleanup.
 
 ```sh
 cargo build --locked
@@ -102,7 +102,9 @@ target/debug/amused-discord --config /etc/amused-discord/config.toml --state-dir
 
 The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart the provider drains unexpired journal entries in order per channel. It logs the possible gap since the previous checkpoint. It does not automatically backfill Discord history for that gap. Use `discord.read` to inspect missed activity.
 
-On each broker connection the provider installs the companion first, then the main skill. It publishes its catalog only after both transfers are confirmed. Before delivery it checks Discord access, re-reads messages that carry text and checks that Muse still acknowledges the catalog. Use `amused status` to check that Muse acknowledged each command listed above. SIGTERM or Ctrl-C stops the socket reader and allows up to six seconds for buffered events to reach the journal.
+The provider renders each `SKILL.md` from its [main template](skills/amused-discord/SKILL.template.md) or [public agent template](skills/amused-discord-public-agents/SKILL.template.md) and [shared instructions](skills/shared). Edit shared mechanics once in those fragments. The templates alone are incomplete. Rebuild and restart the provider to install the complete files.
+
+On each broker connection the provider installs the public agent skill first, then the main skill. It publishes its catalog only after both transfers are confirmed. Before delivery it checks Discord access, re-reads messages that carry text and checks that Muse still acknowledges the catalog. Use `amused status` to check that Muse acknowledged each command listed above. SIGTERM or Ctrl-C stops the socket reader and allows up to six seconds for buffered events to reach the journal.
 
 If a human corrects a message before its first delivery, Muse receives one create with the corrected text. The journal records the delivered revision whether REST or the Gateway saw it first. A confirmed deletion or filtered parent suppresses its quoted text in queued replies. Later edits and deletions are passive. Delete events for previously unseen IDs are skipped because Discord omits the original author and webhook status.
 

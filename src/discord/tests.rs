@@ -75,7 +75,7 @@ impl Peer {
             muse_skills_dir = "skills"
             [guilds."80"]
             privacy_memory = {"81" = "friends"}
-            bot_exchange_limit = {"81" = 0}
+            bot_exchange_limit = {"81" = 0, "84" = 0}
             [guilds."80".channels]
             "81" = "502975d7-ae79-4320-b154-5af11414b781"
             "82" = "502975d7-ae79-4320-b154-5af11414b782"
@@ -314,7 +314,7 @@ async fn lists_only_accessible_routes_and_filters_names() {
     let one = peer.call("discord.list_channels", json!({"limit":1})).await;
     assert_eq!(
         one,
-        json!({"skill_name":"amused-discord","channels":[{"channel_id":"81","privacy_memory":"friends","bot_exchange_limit":0}],
+        json!({"channels":[{"channel_id":"81","skill_name":"amused-discord","privacy_memory":"friends","bot_exchange_limit":0}],
             "next_cursor":"channels:offset:1"})
     );
     let two = peer
@@ -325,9 +325,51 @@ async fn lists_only_accessible_routes_and_filters_names() {
         .await;
     assert_eq!(
         two,
-        json!({"skill_name":"amused-discord","channels":[{"channel_id":"84","name":"builds","privacy_memory":"public-only",
-            "bot_exchange_limit":6}],"next_cursor":null})
+        json!({"channels":[{"channel_id":"84","name":"builds","skill_name":"amused-discord-public-agents",
+            "privacy_memory":"public-only","bot_exchange_limit":0}],"next_cursor":null})
     );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn mixed_channel_skills_count_toward_the_page_budget() {
+    let expected = json!({"channels":[
+        {"channel_id":"83","name":"builds","skill_name":"amused-discord",
+            "privacy_memory":"public-only","bot_exchange_limit":6},
+        {"channel_id":"84","name":"","skill_name":"amused-discord-public-agents",
+            "privacy_memory":"public-only","bot_exchange_limit":0}
+    ], "next_cursor":null});
+    let name = "x".repeat(PAGE_BYTES - ascii_json_len(&expected));
+    let overflow = format!("{name}x");
+    let mut steps = vec![];
+    for last_name in [&name, &overflow] {
+        steps.extend([
+            app(),
+            channel("83", "80", "builds"),
+            perms("83", HISTORY),
+            channel("84", "80", last_name),
+            perms("84", HISTORY),
+        ]);
+    }
+    steps.extend([app(), channel("84", "80", &overflow), perms("84", HISTORY)]);
+    let peer = Peer::new(steps).await;
+    let command = "discord.list_channels";
+    let args = json!({"cursor":"channels:offset:2"});
+    let mut exact = peer.call(command, args.clone()).await;
+    assert_eq!(ascii_json_len(&exact), PAGE_BYTES);
+    exact["channels"][1]["name"] = "".into();
+    assert_eq!(exact, expected);
+
+    let first = peer.call(command, args).await;
+    assert_eq!(first["channels"], json!([expected["channels"][0]]));
+    assert_eq!(first["next_cursor"], "channels:offset:3");
+    let last = peer
+        .call(command, json!({"cursor":first["next_cursor"]}))
+        .await;
+    assert!(ascii_json_len(&last) <= PAGE_BYTES);
+    assert_eq!(last["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(last["channels"][0]["channel_id"], "84");
+    assert_eq!(last["next_cursor"], Value::Null);
     peer.finish().await;
 }
 
@@ -355,7 +397,7 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
     let first = peer.call(command, json!({"limit":1})).await;
     assert_eq!(
         first,
-        json!({"skill_name":"amused-discord","channels":[], "next_cursor":"channels:offset:1"})
+        json!({"channels":[], "next_cursor":"channels:offset:1"})
     );
     let second = peer
         .discord
@@ -367,14 +409,14 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
         .await;
     assert_eq!(
         second,
-        json!({"skill_name":"amused-discord","channels":[], "next_cursor":"channels:offset:2"})
+        json!({"channels":[], "next_cursor":"channels:offset:2"})
     );
     let third = peer
         .call(command, json!({"cursor":second["next_cursor"]}))
         .await;
     assert_eq!(
         third,
-        json!({"skill_name":"amused-discord","channels":[{"channel_id":"83","name":"ok","privacy_memory":"public-only",
+        json!({"channels":[{"channel_id":"83","name":"ok","skill_name":"amused-discord","privacy_memory":"public-only",
             "bot_exchange_limit":6}], "next_cursor":null})
     );
     peer.finish().await;

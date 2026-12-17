@@ -280,6 +280,16 @@ impl Config {
         skill_path(&self.muse_skills_dir, &public_skill_name(&self.skill_name))
     }
 
+    pub(crate) fn room_skill_name(&self, channel_id: &str) -> String {
+        if self.channel_policies.get(channel_id).is_some_and(|policy| {
+            policy.privacy_memory == "public-only" && policy.bot_exchange_limit == 0
+        }) {
+            public_skill_name(&self.skill_name)
+        } else {
+            self.skill_name.clone()
+        }
+    }
+
     pub fn post_rate_limit_per_minute(&self, channel_id: &str) -> u32 {
         self.post_rate_limits
             .get(channel_id)
@@ -653,6 +663,44 @@ muse_skills_dir = "workspace/custom-skills"
         .unwrap();
         assert_policy(&cfg, "8100", "friends", u32::MAX);
         assert_policy(&cfg, "8101", "public-only", 6);
+    }
+
+    #[test]
+    fn room_skill_uses_effective_privacy_and_exchange_limit() {
+        for (privacy, zero_limit_skill) in [
+            ("public-only", "amused-discord-public-agents"),
+            ("friends", "amused-discord"),
+            ("nothing", "amused-discord"),
+        ] {
+            let config = configure_guild(&format!(
+                "default_privacy_memory = '{privacy}'\n\
+                 default_bot_exchange_limit = 0\n\
+                 bot_exchange_limit = {{'8101' = 1}}"
+            ))
+            .unwrap();
+            assert_eq!(config.room_skill_name("8100"), zero_limit_skill);
+            assert_eq!(config.room_skill_name("8101"), "amused-discord");
+            assert_eq!(config.room_skill_name("9100"), "amused-discord");
+        }
+    }
+
+    #[test]
+    fn default_and_custom_instances_select_their_own_room_skills() {
+        let source = format!(
+            "{BASE}\n[guilds.'8000']\n\
+             default_privacy_memory = 'friends'\n\
+             default_bot_exchange_limit = 0\n\
+             privacy_memory = {{'8100' = 'public-only'}}"
+        );
+        let default = load(&source, Some(TOKEN)).unwrap();
+        let custom = load(&format!("skill_name = 'second-bot'\n{source}"), Some(TOKEN)).unwrap();
+        assert_eq!(
+            default.room_skill_name("8100"),
+            "amused-discord-public-agents"
+        );
+        assert_eq!(default.room_skill_name("8101"), "amused-discord");
+        assert_eq!(custom.room_skill_name("8100"), "second-bot-public-agents");
+        assert_eq!(custom.room_skill_name("8101"), "second-bot");
     }
 
     #[test]

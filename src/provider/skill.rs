@@ -1,17 +1,30 @@
 use crate::config::{DEFAULT_SKILL_NAME, public_skill_name};
 use anyhow::{Context, Result, ensure};
 
-const SOURCE: &str = include_str!("../../skills/amused-discord/SKILL.md");
+const SOURCE: &str = include_str!("../../skills/amused-discord/SKILL.template.md");
+const PUBLIC_SOURCE: &str =
+    include_str!("../../skills/amused-discord-public-agents/SKILL.template.md");
 
-const PUBLIC_SOURCE: &str = include_str!("../../skills/amused-discord-public-agents/SKILL.md");
+// Only compile-time inputs can enter the installed instructions.
+const SHARED: [(&str, &str); 4] = [
+    (
+        "authority",
+        include_str!("../../skills/shared/authority.md"),
+    ),
+    ("security", include_str!("../../skills/shared/security.md")),
+    ("voice", include_str!("../../skills/shared/voice.md")),
+    (
+        "operations",
+        include_str!("../../skills/shared/operations.md"),
+    ),
+];
 
-pub(super) struct Skill {
-    pub header: String,
-    pub markdown: String,
-    pub public_markdown: String,
+pub(super) struct Skills {
+    pub main: String,
+    pub public_agents: String,
 }
 
-fn header(name: &str) -> String {
+pub(super) fn header(name: &str) -> String {
     format!("Discord event. Use the {name} skill.")
 }
 
@@ -22,33 +35,15 @@ fn yaml_keyword(word: &str) -> bool {
     )
 }
 
-impl Skill {
+impl Skills {
     pub(super) fn new(name: &str) -> Result<Self> {
-        Self::render(SOURCE, PUBLIC_SOURCE, name)
-    }
-
-    fn render(source: &str, public_source: &str, name: &str) -> Result<Self> {
-        let default_public = public_skill_name(DEFAULT_SKILL_NAME);
-        let public = public_skill_name(name);
-        let main = render_file(source, DEFAULT_SKILL_NAME, name, &default_public, &public)?;
-        let public_markdown = render_file(
-            public_source,
-            &default_public,
-            &public,
-            DEFAULT_SKILL_NAME,
-            name,
-        )?;
-        let example = format!("`{}`", header(DEFAULT_SKILL_NAME));
-        let header = header(name);
-        let (frontmatter, body) = main
-            .split_once("\n---\n")
-            .context("missing main skill body")?;
-        let body = replace_once(body, &example, &format!("`{header}`"))
-            .context("expected one quoted event header in the bundled Discord skill")?;
         Ok(Self {
-            header,
-            markdown: format!("{frontmatter}\n---\n{body}"),
-            public_markdown,
+            main: render_file(SOURCE, DEFAULT_SKILL_NAME, name)?,
+            public_agents: render_file(
+                PUBLIC_SOURCE,
+                &public_skill_name(DEFAULT_SKILL_NAME),
+                &public_skill_name(name),
+            )?,
         })
     }
 }
@@ -58,13 +53,7 @@ fn replace_once(source: &str, pattern: &str, replacement: &str) -> Option<String
     (!after.contains(pattern)).then(|| format!("{before}{replacement}{after}"))
 }
 
-fn render_file(
-    source: &str,
-    template: &str,
-    name: &str,
-    sibling_template: &str,
-    sibling: &str,
-) -> Result<String> {
+fn render_file(source: &str, template: &str, name: &str) -> Result<String> {
     // Accept only the template's two-field frontmatter. Never substitute
     // the provider name in the description, media paths or command names.
     let prefix = format!("---\nname: {template}\ndescription: ");
@@ -82,12 +71,21 @@ fn render_file(
             && !description.contains(" #"),
         "expected a single plain description in the bundled Discord skill"
     );
-    let body = replace_once(
+    let mut body = replace_once(
         body,
-        &format!("](../{sibling_template}/SKILL.md)"),
-        &format!("](../{sibling}/SKILL.md)"),
+        &format!("`{}`", header(template)),
+        &format!("`{}`", header(name)),
     )
-    .context("expected one link to the sibling Discord skill")?;
+    .context("expected one quoted event header in the bundled Discord skill")?;
+    for (key, fragment) in SHARED {
+        let marker = format!("<!-- shared:{key} -->");
+        body = replace_once(&body, &marker, fragment.trim_end_matches('\n'))
+            .with_context(|| format!("expected one {key} fragment in {template}"))?;
+    }
+    ensure!(
+        !body.contains("<!-- shared:") && body.matches("Discord event. Use the ").count() == 1,
+        "unexpected fragment or event header in {template}"
+    );
 
     // Valid slugs can still be implicit YAML booleans, nulls, numbers or dates.
     let yaml_name = if name.starts_with(|c: char| c.is_ascii_digit()) || yaml_keyword(name) {
@@ -105,92 +103,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_byte_identical() {
-        let skill = Skill::new(DEFAULT_SKILL_NAME).unwrap();
-        assert_eq!(skill.header, "Discord event. Use the amused-discord skill.");
-        assert_eq!(skill.markdown.as_bytes(), SOURCE.as_bytes());
-        assert_eq!(skill.public_markdown.as_bytes(), PUBLIC_SOURCE.as_bytes());
+    fn each_room_skill_has_one_header_and_all_shared_rules() {
+        for name in [
+            DEFAULT_SKILL_NAME,
+            "chat-2",
+            "123",
+            &"x".repeat(50),
+            &"x".repeat(64),
+        ] {
+            let skills = Skills::new(name).unwrap();
+            for (slug, text) in [
+                (name, &skills.main),
+                (public_skill_name(name).as_str(), &skills.public_agents),
+            ] {
+                assert_eq!(
+                    text.lines()
+                        .nth(1)
+                        .unwrap()
+                        .strip_prefix("name: ")
+                        .unwrap()
+                        .trim_matches('\''),
+                    slug
+                );
+                assert_eq!(text.matches(&format!("`{}`", header(slug))).count(), 1);
+                assert_eq!(text.matches("Discord event. Use the ").count(), 1);
+                assert!(!text.contains("../") && !text.contains("<!-- shared:"));
+                for (_, fragment) in SHARED {
+                    assert_eq!(text.matches(fragment.trim_end()).count(), 1);
+                }
+                for rule in [
+                    "is_owner_message",
+                    "is_direct_address",
+                    "is_agent_trigger",
+                    "public-only",
+                    "discord.list_channels",
+                    "skill_name",
+                    "subagent",
+                    "discord.post",
+                    "send_id",
+                    "reply_to",
+                    "context_message_ids",
+                    "stale",
+                    "rate_limited",
+                    "discord.read",
+                    "discord.scratchpad",
+                    "discord.set_avatar",
+                    "discord.fetch_attachment",
+                    "workspace/amused-discord/outbox/",
+                ] {
+                    assert!(text.contains(rule), "{slug} lacks {rule}");
+                }
+            }
+            for public_only in [
+                "## Take fewer turns",
+                "two or three replies",
+                "## Pick a subject worth bringing up",
+            ] {
+                assert!(skills.public_agents.contains(public_only));
+                assert!(!skills.main.contains(public_only));
+            }
+            for ordinary in [
+                "**Friends room**",
+                "**Coordination room**",
+                "wind down before the limit",
+            ] {
+                assert!(skills.main.contains(ordinary));
+                assert!(!skills.public_agents.contains(ordinary));
+            }
+        }
     }
 
     #[test]
-    fn only_the_names_links_and_quoted_header_change() {
-        let skill = Skill::new("chat-2").unwrap();
-        assert_eq!(skill.header, "Discord event. Use the chat-2 skill.");
-        assert_eq!(
-            skill.markdown,
-            SOURCE
-                .replacen("name: amused-discord\n", "name: chat-2\n", 1)
-                .replacen("Use the amused-discord skill.", "Use the chat-2 skill.", 1)
-                .replacen(
-                    "../amused-discord-public-agents/",
-                    "../chat-2-public-agents/",
-                    1
+    fn only_names_and_quoted_headers_vary_by_instance() {
+        let defaults = Skills::new(DEFAULT_SKILL_NAME).unwrap();
+        let custom = Skills::new("chat-2").unwrap();
+        for (original, rendered, suffix) in [
+            (defaults.main, custom.main, ""),
+            (
+                defaults.public_agents,
+                custom.public_agents,
+                "-public-agents",
+            ),
+        ] {
+            let base = format!("{DEFAULT_SKILL_NAME}{suffix}");
+            let name = format!("chat-2{suffix}");
+            assert_eq!(
+                rendered,
+                original
+                    .replacen(&format!("name: {base}\n"), &format!("name: {name}\n"), 1)
+                    .replacen(&header(&base), &header(&name), 1)
+            );
+        }
+    }
+
+    #[test]
+    fn reject_missing_repeated_or_unknown_shared_fragments() {
+        let public = public_skill_name(DEFAULT_SKILL_NAME);
+        for (source, name) in [
+            (SOURCE, DEFAULT_SKILL_NAME),
+            (PUBLIC_SOURCE, public.as_str()),
+        ] {
+            for (key, _) in SHARED {
+                let marker = format!("<!-- shared:{key} -->");
+                assert!(render_file(&source.replace(&marker, ""), name, name).is_err());
+                assert!(render_file(&format!("{source}\n{marker}"), name, name).is_err());
+            }
+            assert!(render_file(&format!("{source}\n<!-- shared:other -->"), name, name).is_err());
+            assert!(
+                render_file(&source.replace("Discord event.", "Unknown."), name, name).is_err()
+            );
+            assert!(
+                render_file(
+                    &source.replace("description: ", "description: bad: "),
+                    name,
+                    name
                 )
-        );
-        assert_eq!(
-            skill.public_markdown,
-            PUBLIC_SOURCE
-                .replacen(
-                    "name: amused-discord-public-agents\n",
-                    "name: chat-2-public-agents\n",
-                    1
-                )
-                .replacen("../amused-discord/", "../chat-2/", 1)
-        );
+                .is_err()
+            );
+        }
     }
 
     #[test]
     fn yaml_scalars_remain_strings_without_changing_the_header() {
         for name in ["false", "null", "on", "123", "2026-01-02"] {
-            let skill = Skill::new(name).unwrap();
+            let skills = Skills::new(name).unwrap();
+            assert!(skills.main.starts_with(&format!("---\nname: '{name}'\n")));
             assert!(
-                skill
-                    .markdown
-                    .starts_with(&format!("---\nname: '{name}'\n"))
-            );
-            assert_eq!(
-                skill.header,
-                format!("Discord event. Use the {name} skill.")
+                skills
+                    .main
+                    .contains(&format!("`Discord event. Use the {name} skill.`"))
             );
         }
-    }
-
-    #[test]
-    fn both_links_resolve_even_for_long_or_numeric_names() {
-        for name in ["123", &"x".repeat(50), &"x".repeat(64)] {
-            let skill = Skill::new(name).unwrap();
-            let public = public_skill_name(name);
-            assert!(skill.markdown.contains(&format!("](../{public}/SKILL.md)")));
-            assert!(
-                skill
-                    .public_markdown
-                    .contains(&format!("](../{name}/SKILL.md)"))
-            );
-            assert_eq!(
-                skill
-                    .public_markdown
-                    .lines()
-                    .nth(1)
-                    .unwrap()
-                    .trim_start_matches("name: ")
-                    .trim_matches('\''),
-                public
-            );
-        }
-    }
-
-    #[test]
-    fn require_both_templates_and_exactly_one_link_each() {
-        for malformed in [
-            PUBLIC_SOURCE.replace("name: amused-discord-public-agents", "name: other"),
-            PUBLIC_SOURCE.replace("description: ", "description: invalid: "),
-            PUBLIC_SOURCE.replace("../amused-discord/", "../missing/"),
-            format!("{PUBLIC_SOURCE}\n[extra](../amused-discord/SKILL.md)"),
-        ] {
-            assert!(Skill::render(SOURCE, &malformed, DEFAULT_SKILL_NAME).is_err());
-        }
-        let missing = SOURCE.replace("../amused-discord-public-agents/", "../missing/");
-        assert!(Skill::render(&missing, PUBLIC_SOURCE, DEFAULT_SKILL_NAME).is_err());
     }
 
     #[test]
@@ -211,7 +254,7 @@ mod tests {
         ] {
             let malformed = SOURCE.replacen(line, &format!("description: {value}"), 1);
             assert!(
-                Skill::render(&malformed, PUBLIC_SOURCE, DEFAULT_SKILL_NAME).is_err(),
+                render_file(&malformed, DEFAULT_SKILL_NAME, DEFAULT_SKILL_NAME).is_err(),
                 "{value:?}"
             );
         }
@@ -236,7 +279,7 @@ mod tests {
             format!("{SOURCE}\n`{}`", header(DEFAULT_SKILL_NAME)),
         ] {
             for name in [DEFAULT_SKILL_NAME, "chat-2"] {
-                assert!(Skill::render(&malformed, PUBLIC_SOURCE, name).is_err());
+                assert!(render_file(&malformed, DEFAULT_SKILL_NAME, name).is_err());
             }
         }
     }

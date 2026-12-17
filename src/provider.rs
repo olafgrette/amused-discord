@@ -20,7 +20,7 @@ use amused_sdk::{
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::try_join_all;
 use serde_json::{Value, json};
-use skill::Skill;
+use skill::Skills;
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -52,7 +52,7 @@ fn catalog() -> ProviderDescription {
         "Maximum entries to inspect, 1 to 50. The default is 20. Follow the cursor even on an empty page.",
     );
     let mut channels = CommandSpec::new(
-        "List accessible channels and threads with privacy_memory and bot_exchange_limit. Without an event header, use the page's skill_name to load this provider's main Discord skill.",
+        "List accessible channels and threads with privacy_memory and bot_exchange_limit. Use only the skill_name on the destination row for a directed post.",
     );
     channels.optional = BTreeMap::from([
         ("cursor".into(), cursor.clone()),
@@ -357,15 +357,15 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
             bail!("AMuseD denied {op}");
         }
     }
-    // Publish the dependency before the main skill can refer to it.
+    // Neither room class is ready until both uploads are confirmed.
     install_skill(
         &client,
         bridge.config.public_skill_path(),
-        &bridge.skill.public_markdown,
+        &bridge.skills.public_agents,
     )
     .await
-    .map_err(|err| anyhow!("Discord companion skill installation failed: {err}"))?;
-    install_skill(&client, bridge.config.skill_path(), &bridge.skill.markdown)
+    .map_err(|err| anyhow!("Discord public agent skill installation failed: {err}"))?;
+    install_skill(&client, bridge.config.skill_path(), &bridge.skills.main)
         .await
         .map_err(|err| anyhow!("Discord main skill installation failed: {err}"))?;
     ready.store(true, Ordering::Release);
@@ -556,7 +556,7 @@ impl Drop for Claim<'_> {
 
 struct Bridge {
     config: Arc<Config>,
-    skill: Skill,
+    skills: Skills,
     discord: Arc<Discord>,
     journal: Arc<Journal>,
 }
@@ -587,6 +587,7 @@ impl Bridge {
 
     async fn deliver_route(&self, client: &Client, route: &Route, limit: &Semaphore) -> Result<()> {
         let session = route.session_id.to_string();
+        let header = skill::header(&self.config.room_skill_name(&route.channel_id));
         let mut backoff = Duration::from_secs(1);
         let mut reconciled_head = None;
         loop {
@@ -707,7 +708,7 @@ impl Bridge {
                     Err(_) => eprintln!("Could not confirm notes for channel {}", route.channel_id),
                 }
             }
-            let text = format!("{}\n{body}", self.skill.header);
+            let text = format!("{header}\n{body}");
             match send_envelope(client, &session, &text, image).await {
                 Ok(message_id) => {
                     claim.accept(&message_id)?;
@@ -824,7 +825,7 @@ impl Bridge {
 pub async fn run(config: Arc<Config>, socket: &Path, state_dir: &Path) -> Result<()> {
     crate::media::check_runtime().await?;
     let bridge = Bridge {
-        skill: Skill::new(&config.skill_name)?,
+        skills: Skills::new(&config.skill_name)?,
         discord: Arc::new(Discord::new(config.clone())?),
         journal: Arc::new(Journal::open(state_dir)?),
         config: config.clone(),
@@ -866,7 +867,7 @@ mod tests {
         let endpoint = std::env::var("DISCORD_TEST_WS").unwrap();
         let config = Arc::new(Config::load(&root.join("config.toml"), None).unwrap());
         let bridge = Bridge {
-            skill: Skill::new(&config.skill_name).unwrap(),
+            skills: Skills::new(&config.skill_name).unwrap(),
             config: config.clone(),
             discord: Arc::new(Discord::loopback(config.clone(), port)),
             journal: Arc::new(Journal::open(&root.join("state")).unwrap()),
