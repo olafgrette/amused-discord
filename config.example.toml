@@ -2,14 +2,16 @@
 bot_token = "REPLACE_WITH_DISCORD_BOT_TOKEN"
 owner_user_id = "8300"
 muse_skills_dir = "workspace/custom-skills"
-# Defaults to "amused-discord". Give each bridge on a shared VM a separate skill name.
+# Defaults to "amused-discord". Use a distinct name per bridge on a shared VM.
+# The provider also installs a companion. The -public-agents suffix is reserved.
 # skill_name = "discord-bridge-2"
 private_phrases = []
 
 [guilds."8000"]
 # Guild defaults apply independently. Privacy modes are "public-only", "friends", and "nothing".
 default_privacy_memory = "public-only"
-default_bot_exchange_limit = 6 # 0 removes the bot exchange cap only
+# Zero removes the reply count limit. With public-only it also selects the public agent skill.
+default_bot_exchange_limit = 6
 # Each override applies to one routed channel.
 privacy_memory = { "8101" = "nothing" }
 bot_exchange_limit = { "8100" = 3 }

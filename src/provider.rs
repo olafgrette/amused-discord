@@ -52,7 +52,7 @@ fn catalog() -> ProviderDescription {
         "Maximum entries to inspect, 1 to 50. The default is 20. Follow the cursor even on an empty page.",
     );
     let mut channels = CommandSpec::new(
-        "List accessible configured channels and threads with their privacy_memory and bot_exchange_limit.",
+        "List accessible channels and threads with privacy_memory and bot_exchange_limit. Without an event header, use the page's skill_name to load this provider's main Discord skill.",
     );
     channels.optional = BTreeMap::from([
         ("cursor".into(), cursor.clone()),
@@ -309,8 +309,33 @@ impl Provider for ProviderSession {
     }
 }
 
+async fn install_skill(client: &Client, skill_path: String, markdown: &str) -> Result<()> {
+    let mut bytes = markdown.as_bytes();
+    let expected = bytes.len() as u64;
+    let params = TransferOpenParams::VmUploadOverwrite {
+        vm_path: skill_path.clone(),
+        expected_bytes: Some(expected),
+    };
+    let receipt = client
+        .upload_from(params, &mut bytes, Duration::from_secs(30))
+        .await
+        .map_err(|err| match err {
+            TransferError::Rejected(rpc) => {
+                anyhow!("AMuseD rejected the skill upload (RPC {})", rpc.code)
+            }
+            TransferError::OutcomeUnknown(_) => anyhow!("AMuseD skill upload acknowledgement lost"),
+            _ => anyhow!("AMuseD did not confirm the skill upload"),
+        })?;
+    if receipt.bytes != expected
+        || receipt.result.get("vm_path").and_then(Value::as_str) != Some(skill_path.as_str())
+    {
+        bail!("AMuseD returned an inconsistent skill receipt");
+    }
+    Ok(())
+}
+
 /// Each broker connection owns a fresh readiness flag. A prior VM upload cannot make
-/// a newly connected provider callable before that connection's upload is confirmed.
+/// a newly connected provider callable before both uploads on that connection are confirmed.
 async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
     let ready = Arc::new(AtomicBool::new(false));
     let conn = Connection::connect_provider(
@@ -332,34 +357,23 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
             bail!("AMuseD denied {op}");
         }
     }
-    let skill_path = bridge.config.skill_path();
-    let mut bytes = bridge.skill.markdown.as_bytes();
-    let expected = bytes.len() as u64;
-    let params = TransferOpenParams::VmUploadOverwrite {
-        vm_path: skill_path.clone(),
-        expected_bytes: Some(expected),
-    };
-    let receipt = client
-        .upload_from(params, &mut bytes, Duration::from_secs(30))
+    // Publish the dependency before the main skill can refer to it.
+    install_skill(
+        &client,
+        bridge.config.public_skill_path(),
+        &bridge.skill.public_markdown,
+    )
+    .await
+    .map_err(|err| anyhow!("Discord companion skill installation failed: {err}"))?;
+    install_skill(&client, bridge.config.skill_path(), &bridge.skill.markdown)
         .await
-        .map_err(|err| match err {
-            TransferError::Rejected(rpc) => {
-                anyhow!("AMuseD rejected the skill upload (RPC {})", rpc.code)
-            }
-            TransferError::OutcomeUnknown(_) => anyhow!("AMuseD skill upload acknowledgement lost"),
-            _ => anyhow!("AMuseD did not confirm the skill upload"),
-        })?;
-    if receipt.bytes != expected
-        || receipt.result.get("vm_path").and_then(Value::as_str) != Some(skill_path.as_str())
-    {
-        bail!("AMuseD returned an inconsistent skill receipt");
-    }
+        .map_err(|err| anyhow!("Discord main skill installation failed: {err}"))?;
     ready.store(true, Ordering::Release);
     client
         .commands_changed()
         .await
         .context("AMuseD catalog notification failed")?;
-    eprintln!("Discord skill installed. Command catalog submitted.");
+    eprintln!("Discord skills installed. Command catalog submitted.");
     tokio::select! {
         biased;
         result = conn.wait_closed() => result.context("AMuseD connection ended with an error"),

@@ -314,7 +314,7 @@ async fn lists_only_accessible_routes_and_filters_names() {
     let one = peer.call("discord.list_channels", json!({"limit":1})).await;
     assert_eq!(
         one,
-        json!({"channels":[{"channel_id":"81","privacy_memory":"friends","bot_exchange_limit":0}],
+        json!({"skill_name":"amused-discord","channels":[{"channel_id":"81","privacy_memory":"friends","bot_exchange_limit":0}],
             "next_cursor":"channels:offset:1"})
     );
     let two = peer
@@ -325,7 +325,7 @@ async fn lists_only_accessible_routes_and_filters_names() {
         .await;
     assert_eq!(
         two,
-        json!({"channels":[{"channel_id":"84","name":"builds","privacy_memory":"public-only",
+        json!({"skill_name":"amused-discord","channels":[{"channel_id":"84","name":"builds","privacy_memory":"public-only",
             "bot_exchange_limit":6}],"next_cursor":null})
     );
     peer.finish().await;
@@ -355,7 +355,7 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
     let first = peer.call(command, json!({"limit":1})).await;
     assert_eq!(
         first,
-        json!({"channels":[], "next_cursor":"channels:offset:1"})
+        json!({"skill_name":"amused-discord","channels":[], "next_cursor":"channels:offset:1"})
     );
     let second = peer
         .discord
@@ -367,14 +367,14 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
         .await;
     assert_eq!(
         second,
-        json!({"channels":[], "next_cursor":"channels:offset:2"})
+        json!({"skill_name":"amused-discord","channels":[], "next_cursor":"channels:offset:2"})
     );
     let third = peer
         .call(command, json!({"cursor":second["next_cursor"]}))
         .await;
     assert_eq!(
         third,
-        json!({"channels":[{"channel_id":"83","name":"ok","privacy_memory":"public-only",
+        json!({"skill_name":"amused-discord","channels":[{"channel_id":"83","name":"ok","privacy_memory":"public-only",
             "bot_exchange_limit":6}], "next_cursor":null})
     );
     peer.finish().await;

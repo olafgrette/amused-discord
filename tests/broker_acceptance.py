@@ -346,9 +346,12 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         await self.run_fixture(case="truncated_edit")
 
     async def test_custom_skill_on_broker_reconnect(self):
-        for name, yaml_name in (("amused-discord-sandbox", "amused-discord-sandbox"), ("123", "'123'")):
+        for name in ("amused-discord-sandbox", "123", "a" * 64):
             with self.subTest(name=name):
-                await self.run_fixture(case="custom_skill", skill_name=name, yaml_name=yaml_name)
+                await self.run_fixture(case="custom_skill", skill_name=name, guild_options=(
+                    'agent_bot_ids = {"8101" = ["8301"]}\n'
+                    'bot_exchange_limit = {"8101" = 0}\n'
+                ))
 
     async def test_post_without_citations_and_recover(self):
         await self.run_fixture(case="post", guild_options=(
@@ -380,7 +383,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
     async def test_contextual_send_and_followups(self):
         await self.run_fixture(case="contextual")
 
-    async def run_fixture(self, *, case=None, guild_options="", skill_name=None, yaml_name=None):
+    async def run_fixture(self, *, case=None, guild_options="", skill_name=None):
         binary = await asyncio.to_thread(test_binary)
         # A single pinned SDK connection supports 32 chat subscriptions.
         channels = map(str, range(8100, 8133)) if case == "activity" else ()
@@ -402,23 +405,34 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 env = dict(os.environ, DISCORD_TEST_ROOT=tmp,
                            DISCORD_TEST_HTTP_PORT=str(rest.sockets[0].getsockname()[1]),
                            DISCORD_TEST_WS=f"ws://127.0.0.1:{gateway.sockets[0].getsockname()[1]}")
-                await self.exercise(binary, env, root, peer, case, skill_name or "amused-discord", yaml_name)
+                await self.exercise(binary, env, root, peer, case, skill_name or "amused-discord")
 
-    async def exercise(self, binary, env, root, peer, case, skill_name, yaml_name):
+    async def exercise(self, binary, env, root, peer, case, skill_name):
         host = Host(root)
         shell = ShellCommands(host.providers)
         api = OperatorAPI(host)
-        skill_path = f"workspace/custom-skills/{skill_name}/SKILL.md"
+        base = skill_name if len(skill_name) < 50 else sha256(skill_name.encode()).hexdigest()[:50]
+        companion_name = f"{base}-public-agents"
         delivery_header = f"Discord event. Use the {skill_name} skill."
-        expected_skill = (ROOT / "skills/amused-discord/SKILL.md").read_bytes()
-        for original, rendered in (
-            (b"---\nname: amused-discord\n", f"---\nname: {yaml_name or skill_name}\n".encode()),
-            (b"`Discord event. Use the amused-discord skill.`", f"`{delivery_header}`".encode()),
-        ):
-            self.assertIn(original, expected_skill)
-            expected_skill = expected_skill.replace(original, rendered)
+
+        def expected_upload(template_name, name, *replacements):
+            data = (ROOT / "skills" / template_name / "SKILL.md").read_bytes()
+            yaml_name = f"'{name}'" if name[0].isdigit() else name
+            frontmatter = (f"---\nname: {template_name}\n", f"---\nname: {yaml_name}\n")
+            for original, rendered in (frontmatter, *replacements):
+                self.assertEqual(data.count(original.encode()), 1, f"{template_name}: {original}")
+                data = data.replace(original.encode(), rendered.encode(), 1)
+            return f"workspace/custom-skills/{name}/SKILL.md", data
+
+        expected_uploads = (
+            expected_upload("amused-discord-public-agents", companion_name,
+                            ("](../amused-discord/SKILL.md)", f"](../{skill_name}/SKILL.md)")),
+            expected_upload("amused-discord", skill_name,
+                            ("`Discord event. Use the amused-discord skill.`", f"`{delivery_header}`"),
+                            ("](../amused-discord-public-agents/SKILL.md)", f"](../{companion_name}/SKILL.md)")),
+        )
         uploads = asyncio.Queue()
-        release_upload = asyncio.Event()
+        release_uploads = {path: asyncio.Event() for path, _ in expected_uploads}
         chats = asyncio.Queue()
         subscriptions = {session: asyncio.Queue() for session in peer.sessions.values()}
         subscription_attempts = set()
@@ -458,7 +472,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         async def store_vm_file(path, data):
             if path.startswith("workspace/custom-skills/"):
                 await uploads.put((path, data))
-                await release_upload.wait()
+                if path in release_uploads:
+                    await release_uploads[path].wait()
                 return
             target = (vm_root / path).resolve()
             self.assertTrue(target.is_relative_to(vm_root / "workspace/amused-discord/inbox"))
@@ -492,6 +507,13 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                         synchronized=True)
             return state
 
+        def parse_envelope(text, session_id):
+            header, raw = text.split("\n", 1)
+            self.assertEqual(header, delivery_header)
+            msg = json.loads(raw)
+            self.assertEqual(session_id, peer.sessions[msg["channel_id"]])
+            return msg
+
         class Muse:
             async def subscribe_chat(self, session_id, *, opened):
                 subscription_attempts.add(session_id)
@@ -507,7 +529,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 return VmUploadStream(content_type, store_vm_file)
 
             async def send_image(self, data, mime, session_id, *, message, **kwargs):
-                envelope = json.loads(message.split("\n", 1)[1])
+                envelope = parse_envelope(message, session_id)
                 if envelope.get("text") == "caption with refused image":
                     rejected_images.append(envelope["message_id"])
                     return {"ok": False, "status": 415}
@@ -515,10 +537,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 return await self.send_chat(message, session_id)
 
             async def send_chat(self, text, session_id, **kwargs):
-                header, raw = text.split("\n", 1)
-                assert header == delivery_header, header
-                msg = json.loads(raw)
-                assert session_id == peer.sessions[msg["channel_id"]]
+                msg = parse_envelope(text, session_id)
                 await chats.put(msg)
                 if msg.get("text") == "interrupted send":
                     await held_ack.wait()
@@ -553,15 +572,20 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             nonlocal acknowledged
             acknowledged = False
             gate_checked.clear()
-            release_upload.clear()
+            for release in release_uploads.values():
+                release.clear()
             async with serve_local(root / "control.sock", status,
                                    api=api, operator_uid=os.getuid(),
                                    provider_grants={os.getuid(): {"discord"}}):
-                path, data = await uploads.get()
-                self.assertFalse(host.providers.commands())
-                release_upload.set()
-                self.assertEqual(path, skill_path)
-                self.assertEqual(data, expected_skill)
+                for expected_path, expected_data in expected_uploads:
+                    path, data = await uploads.get()
+                    try:
+                        self.assertFalse(host.providers.commands())
+                        self.assertEqual(path, expected_path)
+                        self.assertEqual(data, expected_data)
+                    finally:
+                        if path in release_uploads:
+                            release_uploads[path].set()
                 while not host.providers.commands():
                     await asyncio.sleep(0.01)
                 self.assertEqual(set(host.providers.commands()), COMMANDS)
@@ -701,10 +725,18 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             if case == "custom_skill":
                 async with process() as (ws, _):
                     for index in (500, 501):
-                        mark = message(index, "8101", "Check the installed skill.")
+                        mark = dict(message(index, "8101", "Check the installed skill."),
+                                    author={"id": "8301", "bot": True}, mentions=[])
                         await peer.create(ws, mark)
                         async with broker():
-                            self.assertEqual((await asyncio.wait_for(chats.get(), 6))["message_id"], mark["id"])
+                            event = await asyncio.wait_for(chats.get(), 6)
+                            self.assertEqual(event["message_id"], mark["id"])
+                            self.assertIs(event["is_agent_trigger"], True)
+                            self.assert_policy(event, "public-only", 0)
+                            listing = await invoke("list_channels")
+                            self.assertEqual(listing["skill_name"], skill_name)
+                            room = next(row for row in listing["channels"] if row["channel_id"] == "8101")
+                            self.assert_policy(room, "public-only", 0)
                 return
             if case == "activity":
                 async with process() as (ws, _):
@@ -1165,7 +1197,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await invoke("read", channel_id="8100"), unavailable)
                     requests = len(peer.requests)
 
-                # Keep the provider running across the broker disconnect and its next skill upload.
+                # Keep the provider running across the broker disconnect and both skill uploads.
                 await peer.create(ws, message(550, "8101", "ready after broker reconnect"))
                 async with broker():
                     self.assertEqual(await invoke("read", channel_id="8101"), unavailable)
@@ -1712,7 +1744,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         def bot(index, user, *, channel="8100", **fields):
             return dict(message(index, channel, "Automated update"), author={"id": user, "bot": True}) | fields
 
-        channels = (await invoke("list_channels"))["channels"]
+        listing = await invoke("list_channels")
+        self.assertEqual(listing["skill_name"], "amused-discord")
+        channels = listing["channels"]
         self.assertCountEqual([row["channel_id"] for row in channels], policies.keys())
         for row in channels:
             channel = row["channel_id"]

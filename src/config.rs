@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
@@ -16,6 +17,20 @@ use private_links::private_targets;
 /// Relative path for the default name. Use `Config::skill_path` for a running instance.
 pub const SKILL_FILE: &str = "amused-discord/SKILL.md";
 pub(crate) const DEFAULT_SKILL_NAME: &str = "amused-discord";
+const PUBLIC_SUFFIX: &str = "-public-agents";
+const SKILL_NAME_LIMIT: usize = 64;
+
+// Reserve the entire longest prefix length for digests. A literal prefix
+// can then never alias a shortened one, even if it looks like a hash.
+pub(crate) fn public_skill_name(name: &str) -> String {
+    let limit = SKILL_NAME_LIMIT - PUBLIC_SUFFIX.len();
+    if name.len() < limit {
+        format!("{name}{PUBLIC_SUFFIX}")
+    } else {
+        let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
+        format!("{}{PUBLIC_SUFFIX}", &digest[..limit])
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
@@ -87,7 +102,7 @@ pub fn valid_id(s: &str) -> bool {
 }
 
 fn valid_skill_name(name: &str) -> bool {
-    name.len() <= 64
+    name.len() <= SKILL_NAME_LIMIT
         && name.split('-').all(|part| {
             !part.is_empty()
                 && part
@@ -129,10 +144,16 @@ impl Config {
             valid_skill_name(&skill_name),
             "skill_name must match [a-z0-9]+(-[a-z0-9]+)* and be at most 64 bytes"
         );
+        ensure!(
+            !skill_name.ends_with(PUBLIC_SUFFIX),
+            "skill_name cannot end in the reserved suffix -public-agents"
+        );
         let skills_dir = &raw.muse_skills_dir;
         ensure!(
-            !skills_dir.trim().is_empty() && valid_vm_path(&skill_path(skills_dir, &skill_name)),
-            "muse_skills_dir and skill_name must form a printable relative VM path within 4096 bytes"
+            !skills_dir.trim().is_empty()
+                && valid_vm_path(&skill_path(skills_dir, &skill_name))
+                && valid_vm_path(&skill_path(skills_dir, &public_skill_name(&skill_name))),
+            "both skill paths under muse_skills_dir must be printable relative VM paths within 4096 bytes"
         );
         ensure!(
             raw.private_phrases.iter().all(|phrase| !phrase.is_empty()),
@@ -253,6 +274,10 @@ impl Config {
 
     pub fn skill_path(&self) -> String {
         skill_path(&self.muse_skills_dir, &self.skill_name)
+    }
+
+    pub(crate) fn public_skill_path(&self) -> String {
+        skill_path(&self.muse_skills_dir, &public_skill_name(&self.skill_name))
     }
 
     pub fn post_rate_limit_per_minute(&self, channel_id: &str) -> u32 {
@@ -866,19 +891,59 @@ muse_skills_dir = "workspace/custom-skills"
     }
 
     #[test]
-    fn skill_path_limit_includes_the_configured_name() {
+    fn companion_names_are_bounded_and_separate_from_primary_names() {
+        let primary = "amused-discord-testing";
+        assert_eq!(
+            public_skill_name(primary),
+            "amused-discord-testing-public-agents"
+        );
+        let shared = "a".repeat(49);
+        assert_eq!(
+            public_skill_name(&shared),
+            format!("{shared}-public-agents")
+        );
+        let mut seen = BTreeSet::new();
+        for name in [
+            primary,
+            DEFAULT_SKILL_NAME,
+            &shared,
+            &format!("{shared}a"),
+            &format!("{shared}b"),
+            &"a".repeat(64),
+        ] {
+            let companion = public_skill_name(name);
+            assert!(seen.insert(companion.clone()));
+            assert!(valid_skill_name(&companion));
+            let source = format!("skill_name = '{name}'\n{BASE}");
+            let config = load(&source, Some(TOKEN)).unwrap();
+            assert_eq!(
+                config.public_skill_path(),
+                format!("workspace/custom-skills/{companion}/SKILL.md")
+            );
+            let collision = format!("skill_name = '{companion}'\n{BASE}");
+            let error = load(&collision, Some(TOKEN)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "skill_name cannot end in the reserved suffix -public-agents"
+            );
+        }
+    }
+
+    #[test]
+    fn skill_path_limit_includes_both_names() {
         for name in [DEFAULT_SKILL_NAME, "x", &"x".repeat(64)] {
-            let suffix = format!("/{name}/SKILL.md");
+            let suffix = format!("/{}/SKILL.md", public_skill_name(name));
             let prefix = "x".repeat(4095 - suffix.len());
             let source = format!("skill_name = '{name}'\n{BASE}");
             let at_limit = source.replace("workspace/custom-skills", &format!("{prefix}x"));
             let config = load(&at_limit, Some(TOKEN)).unwrap();
-            assert_eq!(config.skill_path().len(), 4096);
+            assert!(config.skill_path().len() <= 4096);
+            assert_eq!(config.public_skill_path().len(), 4096);
             let over_limit = source.replace("workspace/custom-skills", &format!("{prefix}é"));
             let error = load(&over_limit, Some(TOKEN)).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "muse_skills_dir and skill_name must form a printable relative VM path within 4096 bytes"
+                "both skill paths under muse_skills_dir must be printable relative VM paths within 4096 bytes"
             );
         }
     }

@@ -665,7 +665,9 @@ impl Discord {
             None => 0,
         };
         let bot = self.bot_with_content_access(deadline).await?;
-        let mut page = json!({"channels":[], "next_cursor":null});
+        // Directed and scheduled posts can start without a live event header.
+        let mut page =
+            json!({"skill_name":self.config.skill_name, "channels":[], "next_cursor":null});
         let mut rows = vec![];
         let mut bytes = ascii_json_len(&page);
         let mut consumed = start;
