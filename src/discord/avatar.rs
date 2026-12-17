@@ -1,7 +1,7 @@
 //! Change only the authenticated bot's global avatar. Discord has no nonce for PATCH.
 use super::{
     Discord, Failure, Journal, Result, StatusCode, now_seconds,
-    outbox::{IMAGE_STAGING, Source},
+    outbox::{FILE_STAGING, Source},
     read_json, valid_id,
 };
 use crate::vm_source::VmSource;
@@ -72,7 +72,7 @@ impl Discord {
             }
 
             let vm = vm.ok_or(Failure::Unavailable)?;
-            let _permit = IMAGE_STAGING
+            let _permit = FILE_STAGING
                 .acquire()
                 .await
                 .expect("open staging semaphore");

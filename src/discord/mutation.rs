@@ -1,6 +1,6 @@
 use super::{Discord, Failure, REST_BYTES, Result, now_seconds, read_json};
 use crate::config::{Route, valid_id};
-use crate::intake::{author_revision_in_guild, has_image};
+use crate::intake::author_revision_in_guild;
 use crate::journal::Journal;
 use crate::message::project;
 use reqwest::StatusCode;
@@ -79,7 +79,6 @@ struct View {
     body: Value,
     revision: String,
     attachment_ids: Vec<String>,
-    image: bool,
     matches_text: bool,
 }
 
@@ -153,7 +152,6 @@ impl Post<'_> {
             body,
             revision,
             attachment_ids,
-            image: has_image(&raw),
             matches_text,
         })
     }
@@ -281,7 +279,8 @@ impl Post<'_> {
                 let receipt = self.record_view(&current)?;
                 if current.matches_text
                     && current.attachment_ids == retained
-                    && (text.is_some_and(|s| !s.trim().is_empty()) || current.image)
+                    && (text.is_some_and(|s| !s.trim().is_empty())
+                        || !current.attachment_ids.is_empty())
                 {
                     return Ok(receipt);
                 }
@@ -289,7 +288,7 @@ impl Post<'_> {
             }
             let request = match text {
                 Some(content) => {
-                    if content.trim().is_empty() && !current.image {
+                    if content.trim().is_empty() && current.attachment_ids.is_empty() {
                         return Err(Failure::Invalid);
                     }
                     retained = current.attachment_ids;
@@ -324,7 +323,7 @@ impl Post<'_> {
                     if let Ok(raw) = read_json(response, REST_BYTES).await
                         && let Ok(view) = self.view(raw, &bot, text)
                         && view.attachment_ids == retained
-                        && (view.body["text"] != "" || view.image)
+                        && (view.body["text"] != "" || !view.attachment_ids.is_empty())
                     {
                         return self.record_view(&view);
                     }

@@ -228,6 +228,36 @@ async fn clears_filtered_caption_preserves_files_and_reports_only_admitted_descr
 }
 
 #[tokio::test]
+async fn clears_a_file_caption_and_reconciles_lost_responses_by_attachment_id() {
+    for (filename, mime, lost) in [
+        ("video.mp4", "video/mp4", false),
+        ("attachment.txt", "text/plain", true),
+    ] {
+        let mut before = message("old");
+        before["attachments"] = json!([{"id":"432","filename":filename,"content_type":mime}]);
+        let mut after = before.clone();
+        after["content"] = "".into();
+        let mut steps = Vec::from(access());
+        steps.push(step(GET, 200, before.clone()));
+        if lost {
+            steps.push(patch("", &["432"], 0, Value::Null));
+            steps.extend(access());
+            steps.push(step(GET, 200, after.clone()));
+        } else {
+            steps.push(patch("", &["432"], 200, after.clone()));
+        }
+        let fixture = Fixture::new(steps).await;
+        fixture.record(&before);
+        let result = fixture.call("discord.edit", edit("")).await;
+        assert_eq!(
+            result,
+            json!({"state":"edited","channel_id":"81","message_id":"101","text":"","attachments":after["attachments"]})
+        );
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn retries_only_after_429_then_reconciles_malformed_success_from_same_id() {
     let before = message("old");
     let mut after_wait = before.clone();

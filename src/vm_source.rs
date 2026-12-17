@@ -2,28 +2,27 @@ use std::fmt;
 
 use amused_sdk::{BoxFuture, Client, TransferError, TransferOpenParams};
 use anyhow::{Result, ensure};
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncRead;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::valid_id;
-use crate::media::MAX_SOURCE_BYTES;
 
 #[derive(Debug)]
-pub(crate) struct InvalidImageSource;
+pub(crate) struct InvalidFileSource;
 
-impl fmt::Display for InvalidImageSource {
+impl fmt::Display for InvalidFileSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("invalid VM image source")
+        f.write_str("invalid VM file source")
     }
 }
 
-impl std::error::Error for InvalidImageSource {}
+impl std::error::Error for InvalidFileSource {}
 
 fn source_error(error: TransferError) -> anyhow::Error {
     if let TransferError::Rejected(rpc) = &error
         && rpc.data.as_ref().and_then(|data| data["kind"].as_str()) == Some("invalid_target")
     {
-        return InvalidImageSource.into();
+        return InvalidFileSource.into();
     }
     error.into()
 }
@@ -60,8 +59,41 @@ impl From<TransferError> for AttachmentUploadError {
     }
 }
 
+type Reader = Box<dyn AsyncRead + Unpin + Send>;
+
+pub(crate) struct Download {
+    reader: Reader,
+    receipt: BoxFuture<'static, Result<u64>>,
+}
+
+impl Download {
+    #[cfg(test)]
+    pub(crate) fn fixture(bytes: Vec<u8>) -> Self {
+        let size = bytes.len() as u64;
+        Self {
+            reader: Box::new(std::io::Cursor::new(bytes)),
+            receipt: Box::pin(async move { Ok(size) }),
+        }
+    }
+
+    // The terminal receipt can precede pipe EOF. Both must agree on the size
+    // before any caller can use the bytes, even when the source is empty.
+    pub(crate) async fn drain<T, F: Future<Output = Result<(T, u64)>>>(
+        self,
+        deadline: Instant,
+        consume: impl FnOnce(Reader) -> F,
+    ) -> Result<T> {
+        timeout_at(deadline, async {
+            let ((value, bytes), receipt) = tokio::try_join!(consume(self.reader), self.receipt)?;
+            ensure!(receipt == bytes, "VM file length mismatch");
+            Ok(value)
+        })
+        .await?
+    }
+}
+
 pub(crate) trait VmSource: Sync {
-    fn read<'a>(&'a self, path: &'a str, deadline: Instant) -> BoxFuture<'a, Result<Vec<u8>>>;
+    fn read<'a>(&'a self, path: &'a str, deadline: Instant) -> BoxFuture<'a, Result<Download>>;
 
     fn write_attachment<'a>(
         &'a self,
@@ -72,7 +104,7 @@ pub(crate) trait VmSource: Sync {
 }
 
 impl VmSource for Client {
-    fn read<'a>(&'a self, path: &'a str, deadline: Instant) -> BoxFuture<'a, Result<Vec<u8>>> {
+    fn read<'a>(&'a self, path: &'a str, deadline: Instant) -> BoxFuture<'a, Result<Download>> {
         Box::pin(async move {
             let params = TransferOpenParams::vm_download(path, None);
             let mut transfer = self
@@ -84,28 +116,12 @@ impl VmSource for Client {
                 .await
                 .map_err(source_error)?
                 .into_pipe_reader()?;
-            // The VM can finish its transfer while the pipe still holds bytes.
-            // Require both EOF and a matching receipt before using the image.
-            let drain = async {
-                let mut bytes = Vec::new();
-                reader
-                    .take(MAX_SOURCE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .await?;
-                ensure!(bytes.len() <= MAX_SOURCE_BYTES, InvalidImageSource);
-                Ok::<_, anyhow::Error>(bytes)
-            };
-            timeout_at(deadline, async {
-                let (bytes, receipt) = tokio::try_join!(drain, async {
-                    transfer.ended().await.map_err(source_error)
-                })?;
-                ensure!(
-                    receipt.bytes == bytes.len() as u64,
-                    "VM image length mismatch"
-                );
-                Ok(bytes)
+            Ok(Download {
+                reader: Box::new(reader),
+                receipt: Box::pin(async move {
+                    Ok(transfer.ended().await.map_err(source_error)?.bytes)
+                }),
             })
-            .await?
         })
     }
 
@@ -142,6 +158,26 @@ impl VmSource for Client {
 #[cfg(test)]
 mod tests {
     use super::attachment_destination;
+
+    #[tokio::test]
+    async fn vm_receipt_and_eof_must_agree_for_empty_and_nonempty_sources() {
+        use tokio::io::AsyncReadExt;
+        for (len, reported) in [(0, 1), (9, 10), (10, 9), (0, 0), (9, 9)] {
+            let mut source = super::Download::fixture(vec![6; len]);
+            source.receipt = Box::pin(async move { Ok(reported) });
+            let result = source
+                .drain(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    |mut reader| async move {
+                        let mut buf = Vec::new();
+                        let n = reader.read_to_end(&mut buf).await?;
+                        Ok((buf, n as u64))
+                    },
+                )
+                .await;
+            assert_eq!(result.is_ok(), len as u64 == reported);
+        }
+    }
 
     #[test]
     fn restrict_overwrite_to_attachment_destinations() {

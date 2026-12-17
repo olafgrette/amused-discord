@@ -138,7 +138,7 @@ fn catalog() -> ProviderDescription {
         ),
     ]);
     let mut post = CommandSpec::new(
-        "Post to a configured channel from any chat. Use text, one image, or both. Optional citations require fresh context. A reply_to alone just adds a Discord reply arrow.",
+        "Post to a configured channel from any chat. Use text, one unchanged file (Discord decides size and type), or both. Optional citations require fresh context. A reply_to alone just adds a Discord reply arrow.",
     );
     post.required = send_ids;
     post.optional = BTreeMap::from([
@@ -161,7 +161,7 @@ fn catalog() -> ProviderDescription {
             "source".into(),
             ParamSpec::new(
                 "object",
-                "Image vm_path under workspace/amused-discord/outbox/<channel_id>/<key>/. Key is reply_to, else newest citation, else the canonical send UUID.",
+                "Pass-through file vm_path under workspace/amused-discord/outbox/<channel_id>/<key>/. Key is reply_to, else newest citation, else the canonical send UUID.",
             ),
         ),
     ]);

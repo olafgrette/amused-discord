@@ -1,13 +1,12 @@
 //! Create Message. Only the owner of a durable reservation may read the VM or POST.
 
-use super::outbox::{IMAGE_STAGING, Source};
+use super::outbox::{FILE_STAGING, Source, Spool};
 use super::{
     Discord, Failure, REST_BYTES, Result, Route, StatusCode, now_seconds, project, read_json,
     valid_id, wait_for_retry,
 };
 use crate::intake::author_revision_in_guild;
-use crate::journal::{ExpectedFile, Journal, MAX_CONTEXT, PostDispatch, StagedUpload};
-use crate::media::PreparedImage;
+use crate::journal::{Journal, MAX_CONTEXT, PostDispatch, StagedUpload};
 use crate::vm_source::VmSource;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::multipart::{Form, Part};
@@ -49,7 +48,7 @@ struct Draft<'a> {
     parent: Option<&'a str>,
     context: Vec<&'a str>,
     text: &'a str,
-    image: Option<Source<'a>>,
+    source: Option<Source<'a>>,
 }
 
 impl<'a> Draft<'a> {
@@ -90,7 +89,7 @@ impl<'a> Draft<'a> {
             parent,
             context,
             text: args.text,
-            image: args.source,
+            source: args.source,
         })
     }
 
@@ -121,7 +120,7 @@ impl<'a> Draft<'a> {
             ),
         }
         .expect("serializing text arguments into a digest");
-        if let Some(source) = &self.image {
+        if let Some(source) = &self.source {
             serde_json::to_writer(&mut digest, source.vm_path)
                 .expect("serializing the source path into a digest");
         }
@@ -129,19 +128,22 @@ impl<'a> Draft<'a> {
     }
 }
 
-struct StagedImage {
-    image: PreparedImage,
+struct StagedFile {
+    spool: Spool,
     upload: StagedUpload,
     revisions: Vec<String>,
     _permit: SemaphorePermit<'static>,
 }
 
-impl StagedImage {
+impl StagedFile {
     fn multipart(&self, payload: &Value) -> SendResult<Form> {
-        let file = Part::bytes(self.image.bytes.clone())
-            .file_name(self.upload.file.filename.clone())
-            .mime_str(self.image.mime)
-            .map_err(|_| Failure::Unavailable.response())?;
+        let file = Part::stream_with_length(
+            self.spool.body(self.upload.file.size),
+            self.upload.file.size,
+        )
+        .file_name(self.upload.file.filename.clone())
+        .mime_str(&self.upload.file.content_type)
+        .map_err(|_| Failure::Unavailable.response())?;
         let json = Part::text(payload.to_string())
             .mime_str("application/json")
             .map_err(|_| Failure::Unavailable.response())?;
@@ -284,7 +286,20 @@ impl Attempt<'_> {
         if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
             self.phase = Phase::Checking;
             let failure = match status {
-                StatusCode::BAD_REQUEST => Failure::Invalid,
+                StatusCode::PAYLOAD_TOO_LARGE => return Err(refused("too_large")),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => return Err(refused("invalid_file")),
+                StatusCode::BAD_REQUEST => {
+                    // Classify by Discord code only. Error strings can include
+                    // submitted data and must not enter the journal or reply.
+                    if let Ok(body) = read_json(response, 64 * 1024).await {
+                        match body["code"].as_u64() {
+                            Some(40005 | 50045) => return Err(refused("too_large")),
+                            Some(50046 | 50110 | 50123) => return Err(refused("invalid_file")),
+                            _ => {}
+                        }
+                    }
+                    Failure::Invalid
+                }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Forbidden,
                 _ => Failure::from_status(status),
             };
@@ -478,41 +493,26 @@ impl Discord {
                 "message_id":parent, "fail_if_not_exists":true});
             payload["allowed_mentions"]["replied_user"] = false.into();
         }
-        let staged = if let Some(source) = &draft.image {
+        let staged = if let Some(source) = &draft.source {
             access.require_write()?;
             let vm = vm.ok_or_else(|| Failure::Unavailable.response())?;
-            let permit = IMAGE_STAGING
+            let permit = FILE_STAGING
                 .acquire()
                 .await
                 .expect("open staging semaphore");
             let revisions = self
                 .fresh_context(attempt.journal, route, sources, &access.bot, deadline)
                 .await?;
-            let image = source
-                .prepare(vm, deadline)
+            let (spool, upload) = source
+                .prepare_post(vm, deadline)
                 .await
                 .map_err(|e| e.response())?;
-            let filename = match image.mime {
-                "image/png" => "image.png",
-                "image/jpeg" => "image.jpg",
-                _ => return Err(Failure::Invalid.response()),
-            };
-            let upload = StagedUpload {
-                sha256: Sha256::digest(&image.bytes).into(),
-                file: ExpectedFile {
-                    filename: filename.into(),
-                    content_type: image.mime.into(),
-                    size: image.bytes.len() as u64,
-                    width: image.width,
-                    height: image.height,
-                },
-            };
             access = self
                 .channel_access(route, deadline)
                 .await
                 .map_err(|e| e.response())?;
-            Some(StagedImage {
-                image,
+            Some(StagedFile {
+                spool,
                 upload,
                 revisions: revisions
                     .into_iter()

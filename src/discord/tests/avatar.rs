@@ -35,9 +35,9 @@ impl VmSource for Vm {
         &'a self,
         path: &'a str,
         _: Instant,
-    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<Vec<u8>>> {
+    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<crate::vm_source::Download>> {
         assert_eq!(path, args()["source"]["vm_path"]);
-        Box::pin(async { Ok(self.0.clone()) })
+        Box::pin(async { Ok(crate::vm_source::Download::fixture(self.0.clone())) })
     }
 
     fn write_attachment<'a>(

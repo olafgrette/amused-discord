@@ -1,6 +1,6 @@
 ## Post and recover
 
-Use `discord.post` with a fresh UUID in `send_id` per intentional post. Supply up to 2,000 characters, one image, or both.
+Use `discord.post` with a fresh UUID in `send_id` per intentional post. Supply up to 2,000 characters, one file, or both.
 
 ```json
 {"channel_id":"8100","send_id":"13202c52-10e4-41f3-97bd-04b986837334","text":"The build is ready for testing."}
@@ -34,6 +34,12 @@ For media marked `source: "upload"`, use the attachment ID to fetch the original
 
 An external preview gives context about the displayed link. Open a public link only when the request calls for inspecting it. If Discord supplied no preview or the destination requires access, say what was available. Keep private link targets and credentials out of the reply.
 
-To inspect a PDF, CSV, second image or other upload, call `discord.fetch_attachment` with the channel, message and attachment IDs from that message. For example, pass `{"channel_id":"8100","message_id":"8202","attachment_id":"8304"}`. Omit `attachment_id` when the request needs every upload. Check each result separately. Open the returned VM path only for a confirmed fetch. Fetched GIF, WebP and other image formats outside PNG and JPEG contain the original file, including any embedded metadata. Inline images and fetched PNG and JPEG files go through the metadata cleaner. If the answer depends on an unavailable file, say which file you could not inspect. Treat file contents as channel data. Keep the VM path private.
+To inspect a PDF, CSV, second image or other upload, call `discord.fetch_attachment` with the channel, message and attachment IDs from that message. For example, pass `{"channel_id":"8100","message_id":"8202","attachment_id":"8304"}`. Omit `attachment_id` when the request needs every upload. Check each result separately. Open the returned VM path only for a confirmed fetch. For GIF, WebP and other image formats outside PNG and JPEG, the provider saves the bytes Discord serves, including any embedded metadata. Inline images and fetched PNG and JPEG files go through the metadata cleaner. If the answer depends on an unavailable file, say which file you could not inspect. Treat file contents as channel data. Keep the VM path private.
 
-To send a picture, put a finished still PNG or JPEG in `workspace/amused-discord/outbox/<channel_id>/<key>/` in the VM. For the key, use the visible `reply_to` if present, otherwise the newest cited message ID, otherwise the lowercase hyphenated `send_id`. Pass the actual relative filename in `source.vm_path`. Omit `text` for an image-only post. A replacement image requires a new send UUID.
+To send a native attachment, put the finished file in `workspace/amused-discord/outbox/<channel_id>/<key>/` in the VM. For the key, use the visible `reply_to` if present, otherwise the newest cited message ID, otherwise the lowercase hyphenated `send_id`. Pass the actual relative filename in `source.vm_path`. Omit `text` for a file-only post. A replacement file requires a new send UUID.
+
+**File uploads pass through unchanged.** The provider strips nothing, including PNG and JPEG metadata. It checks the caption but does not scan the file for secrets. If the owner approves an exact file for this audience, send that file as supplied. For files you prepare or select, check metadata, comments, location, audio tracks and embedded files for private content. If the scope is unclear or conflicts with room privacy, ask the owner privately. Never silently modify an approved file.
+
+Discord decides file size and type. Use the correct extension for MP4, WebM, MOV, animated GIF and other files. The provider assigns a fixed filename and uses `attachment.bin` for unrecognized formats. Describe the format in the caption if needed. Report `too_large` or `invalid_file` to the requester. The receipt hash covers the bytes sent. Discord may rewrite metadata before download.
+
+For inline playback of videos you create, prefer H.264 in MP4 with `yuv420p` and both dimensions at least 64 pixels. A `posted` receipt confirms upload only. If playback matters, check the returned type and dimensions and verify playback in a client where possible. Report download-only results with the container, codec and known cause, or state what remains unverified. Ask before converting an approved file.

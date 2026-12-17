@@ -127,11 +127,11 @@ impl VmSource for RoomVm {
         &'a self,
         path: &'a str,
         _: Instant,
-    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<Vec<u8>>> {
+    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<crate::vm_source::Download>> {
         Box::pin(async move {
             assert_eq!(path, self.path);
             *self.reads.lock().unwrap() += 1;
-            Ok(png())
+            Ok(crate::vm_source::Download::fixture(png()))
         })
     }
 

@@ -217,12 +217,6 @@ fn image_kind(a: &Value) -> Option<ImageKind> {
     .then_some(ImageKind::Other)
 }
 
-pub(crate) fn has_image(raw: &Value) -> bool {
-    items(&raw["attachments"])
-        .iter()
-        .any(|a| image_kind(a).is_some())
-}
-
 pub(crate) struct ImageCandidate<'a> {
     pub id: &'a str,
     pub attachment: &'a Value,

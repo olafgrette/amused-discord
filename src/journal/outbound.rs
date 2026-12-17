@@ -179,14 +179,15 @@ fn migrate_posts(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-/// One outgoing staged PNG or JPEG, recorded with its digest at dispatch.
+/// One outgoing file, recorded with its digest at dispatch.
 #[derive(Debug)]
 pub struct StagedUpload {
     pub sha256: [u8; 32],
     pub file: ExpectedFile,
 }
 
-/// What Discord must report for the uploaded file.
+/// Metadata recorded at dispatch. A zero width and height together mean
+/// dimensions were not measured for this file.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExpectedFile {
     pub filename: String,
@@ -200,13 +201,74 @@ impl ExpectedFile {
     /// The proof REST and Gateway share that one raw Discord attachment is
     /// this upload. Discord can omit the MIME type and dimensions.
     pub fn proven_by(&self, file: &Value) -> bool {
+        let legacy_image = matches!(self.content_type.as_str(), "image/png" | "image/jpeg");
+        let unmeasured = (self.width, self.height) == (0, 0);
+        let dimension_matches = |reported: &Value, expected: u32| match reported {
+            Value::Null => true,
+            _ if unmeasured => reported.as_u64().is_some_and(|n| n > 0),
+            _ => *reported == expected,
+        };
         file["id"].as_str().is_some_and(valid_id)
             && file["filename"] == *self.filename
             && file["size"].as_u64() == Some(self.size)
-            && (file["content_type"].is_null() || file["content_type"] == *self.content_type)
-            && (file["width"].is_null() || file["width"] == self.width)
-            && (file["height"].is_null() || file["height"] == self.height)
+            && dimension_matches(&file["width"], self.width)
+            && dimension_matches(&file["height"], self.height)
+            && match &file["content_type"] {
+                Value::Null => true,
+                Value::String(mime) if legacy_image => mime == &self.content_type,
+                Value::String(mime) => self.matches_media_type(mime),
+                _ => false,
+            }
     }
+
+    fn matches_media_type(&self, reported: &str) -> bool {
+        fn essence(mime: &str) -> &str {
+            mime.split_once(';')
+                .map_or(mime, |(base, _)| base)
+                .trim_matches([' ', '\t'])
+        }
+        let reported = essence(reported);
+        let expected = essence(&self.content_type);
+        if reported.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        // Allow specific container aliases and plain-text detection for
+        // files sent with text or JSON labels. Never infer a match from a type prefix.
+        let aliases: &[&str] = match expected {
+            "audio/wav" => &["audio/x-wav", "audio/wave", "audio/vnd.wave"],
+            "audio/mpeg" => &["audio/mp3"],
+            "audio/ogg" => &["application/ogg", "video/ogg"],
+            "video/mp4" => &["audio/mp4", "application/mp4", "video/x-m4v"],
+            "audio/mp4" => &["audio/x-m4a", "application/mp4", "video/mp4"],
+            "audio/flac" => &["audio/x-flac"],
+            "video/x-matroska" => &["video/matroska"],
+            "video/webm" => &["audio/webm"],
+            "text/markdown" | "text/csv" | "application/json" => &["text/plain"],
+            "application/zip" => &["application/x-zip-compressed"],
+            _ => &[],
+        };
+        if aliases
+            .iter()
+            .any(|alias| reported.eq_ignore_ascii_case(alias))
+        {
+            return true;
+        }
+        // Only an untyped upload can acquire a more specific type at Discord.
+        self.filename == "attachment.bin"
+            && expected.eq_ignore_ascii_case("application/octet-stream")
+            && reported.split_once('/').is_some_and(|(kind, subtype)| {
+                valid_media_type_name(kind) && valid_media_type_name(subtype)
+            })
+    }
+}
+
+// RFC 6838 restricted-name, for concrete media types (no wildcards).
+fn valid_media_type_name(name: &str) -> bool {
+    name.len() <= 127
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&c))
 }
 
 // A missing list means no uploads. Anything else, including null, is malformed.
@@ -776,6 +838,8 @@ impl Journal {
                     matches!(
                         *s,
                         "invalid"
+                            | "invalid_file"
+                            | "too_large"
                             | "stale"
                             | "filtered"
                             | "forbidden"

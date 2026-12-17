@@ -12,7 +12,11 @@ struct Vm {
 }
 
 impl VmSource for Vm {
-    fn read<'a>(&'a self, _: &'a str, _: Instant) -> BoxFuture<'a, anyhow::Result<Vec<u8>>> {
+    fn read<'a>(
+        &'a self,
+        _: &'a str,
+        _: Instant,
+    ) -> BoxFuture<'a, anyhow::Result<crate::vm_source::Download>> {
         panic!("fetch opened a VM download")
     }
 

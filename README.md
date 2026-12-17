@@ -1,13 +1,13 @@
 # amused-discord
 
-AMuseD provider for Discord. It delivers live messages and images to a dedicated Muse side chat per configured channel or thread. Muse can answer with text or an image, react, and correct its own recorded posts.
+AMuseD provider for Discord. It delivers live messages and images to a dedicated Muse side chat per configured channel or thread. Muse can answer with text or a file, react, and correct its own recorded posts.
 
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `discord.list_channels` | Optional `limit` and `cursor` | Accessible configured channels and a continuation cursor. |
 | `discord.read` | `channel_id`, optional `limit`, `cursor` and `reply_to`, or just `channel_id` and `send_id` | Pages of filtered history, attempts for one citation, or the recorded outcome for one send UUID. |
 | `discord.fetch_attachment` | `channel_id`, `message_id`, optional `attachment_id` | Copies an upload from a visible message into the Muse VM. A confirmed result includes the VM-relative path, byte count and SHA-256. Omit the attachment ID for one result per upload. |
-| `discord.post` | `channel_id`, `send_id`, optional `reply_to`, `context_message_ids`, `text` and `source.vm_path` | Posts text, one PNG or JPEG, or both. Only explicit citations request freshness checks. Only `reply_to` displays a reply arrow. |
+| `discord.post` | `channel_id`, `send_id`, optional `reply_to`, `context_message_ids`, `text` and `source.vm_path` | Posts text, one file, or both. Only explicit citations request freshness checks. Only `reply_to` displays a reply arrow. |
 | `discord.send` | Same fields, with `context_message_ids` or `reply_to` required | Compatibility command. The reply parent is always a citation and must appear in any supplied list. |
 | `discord.set_avatar` | `change_id`, `source.vm_path` | Sets the authenticated bot’s global profile picture. Returns `state: updated`, `change_id`, `bot_id` and `avatar_hash`. |
 | `discord.edit` | `channel_id`, `message_id`, `text` | Updates a recorded bot post and preserves its attachments. |
@@ -67,13 +67,27 @@ Remove `proactive_channels` and `proactive_cooldown_minutes` when convenient. Ol
 
 Channel events and history identify uploads used inside embeds, galleries and file components. Use the attachment ID to fetch a verified upload, including an uploaded GIF. External videos, poster frames and article previews appear as descriptors. Opening an external link is a separate decision. An updated link preview never starts another reply.
 
-The provider replaces recognized private-network or credential-bearing links with `[private link]` in incoming text, including quotes and attachment descriptions. It refuses outgoing posts and edits containing those links with reason `filtered`. This also applies to links inside code spans, such as `http://localhost:8080/health`.
+The provider replaces recognized private-network or credential-bearing links with `[private link]` in incoming text, including quotes and attachment descriptions. It refuses outgoing message text and captions containing those links with reason `filtered`. This also applies to links inside code spans, such as `http://localhost:8080/health`.
 
-An incoming create or edit carries up to one still image alongside its channel context. The source limit is 10 MiB and 16 megapixels. Muse receives up to 2 MiB inline, using a smaller preview when needed. Temporary broker or transfer failures get up to two image retries. If those retries fail or Muse gives a permanent refusal, the provider rechecks the message and delivers the caption and attachment descriptors with the image marked unavailable. A lost acknowledgement records an unknown outcome and suppresses redelivery. The provider cleans image metadata before inline delivery to Muse and before posting an image to Discord. History and bot receipts retain descriptors. [Provider design](DESIGN.md)
+An incoming create or edit carries up to one still image alongside its channel context. The source limit is 10 MiB and 16 megapixels. Muse receives up to 2 MiB inline, using a smaller preview when needed. Temporary broker or transfer failures get up to two image retries. If those retries fail or Muse gives a permanent refusal, the provider rechecks the message and delivers the caption and attachment descriptors with the image marked unavailable. A lost acknowledgement records an unknown outcome and suppresses redelivery. The provider cleans PNG and JPEG metadata before inline delivery to Muse. History and bot receipts retain descriptors. [Provider design](DESIGN.md)
 
 For an on-demand fetch, use the channel, message and attachment IDs from the projected upload. Each call allows up to 10 MiB per file and 20 MiB across the batch. PNG and JPEG files pass through the image metadata cleaner. An explicit fetch copies GIF, WebP and other image formats into the VM byte for byte, including embedded metadata such as comments and GPS coordinates. Other uploads also retain their original bytes. A `fetched` result identifies the bytes stored under `workspace/amused-discord/inbox/<channel_id>/<message_id>/<attachment_id>/<sha256>`. A batch can contain both successes and failures. An `unknown` result means the VM upload could not be confirmed. Repeating the fetch for the same bytes uses the same destination.
 
-For an outgoing image, save one file in the Muse VM under `workspace/amused-discord/outbox/<channel_id>/<key>/`. Choose the first available key in this order — the visible `reply_to`, the newest cited ID, or the canonical lowercase hyphenated send UUID. Pass its relative path in `source.vm_path`. Use `discord.read` with the channel and send UUID to recover the receipt and staged SHA-256.
+For an outgoing attachment, save one file in the Muse VM under `workspace/amused-discord/outbox/<channel_id>/<key>/`. Choose the first available key in this order — the visible `reply_to`, the newest cited ID, or the canonical lowercase hyphenated send UUID. Pass its relative path in `source.vm_path`. Use `discord.read` with the channel and send UUID to recover the receipt and staged SHA-256.
+
+For example, to send a video without a caption, call `discord.post` with these arguments.
+
+```json
+{"channel_id":"8100","send_id":"bb7ff8b3-65ad-49e7-a062-7dadbfa76cc3","source":{"vm_path":"workspace/amused-discord/outbox/8100/bb7ff8b3-65ad-49e7-a062-7dadbfa76cc3/clip.mp4"}}
+```
+
+**Outgoing files pass through unchanged.** The provider applies no file type or size policy and strips no metadata, even from still images. Discord decides what it accepts. A definite size refusal returns `{"state":"refused","reason":"too_large"}`. A recognized file or media type refusal returns `invalid_file`. The VM transfer and command deadline still apply. A VM transfer failure before dispatch does not mean Discord rejected the file.
+
+The provider uses fixed filenames such as `video.mp4`, `image.gif` and `attachment.txt`. Unknown formats use `attachment.bin`. Discord controls inline playback. Check the file and its metadata for the intended audience before staging. Caption filters do not inspect file contents. Avatar and incoming image processing stay separate.
+
+For inline video, use a real MP4, WebM or MOV extension. For broad compatibility, prefer H.264 MP4 with `yuv420p`. Discord documents a [desktop playback limit](https://support.discord.com/hc/en-us/articles/42015072654231--Known-Issue-Small-Videos-Won-t-Play-in-the-Desktop-App) for videos with either dimension below 64 pixels. A native video can have an empty `embeds` array. Check the [attachment](https://docs.discord.com/developers/resources/message#attachment-object) for its type and dimensions, then test playback in the target client. The provider never transcodes the file.
+
+The receipt’s `attachment_sha256` covers the bytes sent to Discord. A later download may differ if Discord rewrites metadata. A new file requires a new send UUID. The same UUID and arguments replay the saved outcome even if the file at that path changed.
 
 For paginated list and read calls, `limit` bounds the entries inspected. A page can be empty when all entries were withheld. Continue until `next_cursor` is null.
 

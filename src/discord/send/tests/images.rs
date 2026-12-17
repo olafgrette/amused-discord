@@ -1,5 +1,5 @@
 use super::*;
-use crate::vm_source::{AttachmentUploadError, InvalidImageSource};
+use crate::vm_source::{AttachmentUploadError, InvalidFileSource};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VM_PATH: &str = "workspace/amused-discord/outbox/81/100/private draft 世界";
@@ -28,6 +28,7 @@ type ReadGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 // Reading removes the file. A duplicate or rate-limit retry cannot obtain it again.
 #[derive(Default)]
 struct Vm {
+    path: Option<String>,
     file: Mutex<Option<anyhow::Result<Vec<u8>>>>,
     reads: AtomicUsize,
     gate: Mutex<Option<ReadGate>>,
@@ -45,6 +46,18 @@ impl Vm {
         })
     }
 
+    fn named(filename: &str, bytes: Vec<u8>) -> (Arc<Self>, Value) {
+        let path = format!("workspace/amused-discord/outbox/81/100/{filename}");
+        let mut args = image_args();
+        args["source"]["vm_path"] = path.clone().into();
+        let vm = Self {
+            path: Some(path),
+            file: Mutex::new(Some(Ok(bytes))),
+            ..Self::default()
+        };
+        (Arc::new(vm), args)
+    }
+
     fn hold(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (send, seen) = oneshot::channel();
         let (release, recv) = oneshot::channel();
@@ -58,9 +71,9 @@ impl VmSource for Vm {
         &'a self,
         path: &'a str,
         _: Instant,
-    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<Vec<u8>>> {
+    ) -> amused_sdk::BoxFuture<'a, anyhow::Result<crate::vm_source::Download>> {
         Box::pin(async move {
-            assert_eq!(path, VM_PATH);
+            assert_eq!(path, self.path.as_deref().unwrap_or(VM_PATH));
             self.reads.fetch_add(1, Ordering::SeqCst);
             let result = self
                 .file
@@ -73,7 +86,7 @@ impl VmSource for Vm {
                 send.send(()).unwrap();
                 release.await?;
             }
-            result
+            result.map(crate::vm_source::Download::fixture)
         })
     }
 
@@ -83,7 +96,7 @@ impl VmSource for Vm {
         _: &'a [u8],
         _: Instant,
     ) -> amused_sdk::BoxFuture<'a, std::result::Result<(), AttachmentUploadError>> {
-        panic!("outgoing images must only read the VM")
+        panic!("outgoing uploads must only read the VM")
     }
 }
 
@@ -207,7 +220,7 @@ async fn one_download_across_racing_calls_and_multipart_retry() {
 }
 
 #[tokio::test]
-async fn jpeg_uses_its_validated_mime_and_filename() {
+async fn jpeg_keeps_original_bytes_and_uses_fixed_mime_and_filename() {
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABAb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCQgKEF/9k=").unwrap();
     let f = Fixture::new().await;
@@ -380,9 +393,9 @@ async fn a_retry_keeps_its_staging_permit_until_settlement() {
         .unwrap()
         .unwrap();
 
-    // The first image is clean and ready for retry. Occupy the second slot
+    // The first image is staged and ready for retry. Occupy the second slot
     // and let another invocation exhaust its deadline waiting to read the VM.
-    let other = timeout_at(Instant::now() + BUDGET, IMAGE_STAGING.acquire())
+    let other = timeout_at(Instant::now() + BUDGET, FILE_STAGING.acquire())
         .await
         .unwrap()
         .unwrap();
@@ -421,16 +434,10 @@ async fn deadline_during_vm_read_leaves_a_definite_refusal() {
 }
 
 #[tokio::test]
-async fn failed_oversized_and_truncated_downloads_replay_their_refusal_after_restart() {
-    let oversized =
-        anyhow::Error::new(InvalidImageSource).context("fixture VM download exceeds size limit");
-    let mut oversized_png = png();
-    oversized_png.resize(crate::media::MAX_SOURCE_BYTES + 1, 0);
+async fn failed_vm_downloads_replay_their_refusal_after_restart() {
     for (vm, reason) in [
         (Arc::new(Vm::default()), "unavailable"),
-        (Vm::with_result(Err(oversized)), "invalid"),
-        (Vm::with_file(oversized_png), "invalid"),
-        (Vm::with_file(png()[..40].to_vec()), "invalid"),
+        (Vm::with_result(Err(InvalidFileSource.into())), "invalid"),
     ] {
         let f = Fixture::new().await;
         f.admit(now_seconds());
@@ -493,7 +500,7 @@ async fn lost_upload_response_recovers_across_restart_without_the_vm_file() {
     let mut dirty = png();
     let private = b"private fixture metadata";
     dirty.extend(private);
-    let vm = Vm::with_file(dirty);
+    let vm = Vm::with_file(dirty.clone());
     let unknown = json!({"state":"unknown"});
     assert_eq!(
         f.send_image(vm.clone(), args.clone(), BUDGET)
@@ -504,7 +511,7 @@ async fn lost_upload_response_recovers_across_restart_without_the_vm_file() {
     {
         let state = f.state.lock().unwrap();
         assert_eq!(state.uploads.len(), 1);
-        assert_upload(&state.uploads[0], CONTENT, "image.png", "image/png", &png());
+        assert_upload(&state.uploads[0], CONTENT, "image.png", "image/png", &dirty);
     }
     let db = std::fs::read(f.root.path().join("state/journal.sqlite3")).unwrap();
     for needle in [VM_PATH.as_bytes(), private.as_slice(), png().as_slice()] {
@@ -512,7 +519,8 @@ async fn lost_upload_response_recovers_across_restart_without_the_vm_file() {
     }
     let f = f.restart().await;
     assert_eq!(f.call(&args).await, unknown);
-    let raw = confirmed(CONTENT);
+    let mut raw = confirmed(CONTENT);
+    raw["attachments"][0]["size"] = dirty.len().into();
     let body = project(&raw, f.route(), None, "42", &f.discord.config).unwrap();
     let receipt = f
         .journal
@@ -529,8 +537,243 @@ async fn lost_upload_response_recovers_across_restart_without_the_vm_file() {
     assert_eq!(f.call(&args).await, receipt);
     assert_eq!(
         f.journal.entries(f.route(), PARENT, 0, 10).unwrap()[0].1["attachment_sha256"],
-        format!("{:x}", Sha256::digest(png()))
+        format!("{:x}", Sha256::digest(&dirty))
     );
     assert!(f.state.lock().unwrap().uploads.is_empty());
     assert_eq!(vm.reads.load(Ordering::SeqCst), 1);
+}
+
+// Small synthetic media fixtures exercise real container headers. No codecs
+// or media tools are required to run the suite.
+#[tokio::test]
+async fn native_files_keep_exact_bytes_across_rate_limit_and_replay() {
+    let files: &[(&str, &str, &str, &[u8])] = &[
+        (
+            "personal title.MP4",
+            "video.mp4",
+            "video/mp4",
+            include_bytes!("../../../../tests/fixtures/small.mp4"),
+        ),
+        (
+            "clip.mov",
+            "video.mov",
+            "video/quicktime",
+            include_bytes!("../../../../tests/fixtures/small.mov"),
+        ),
+        (
+            "clip.webm",
+            "video.webm",
+            "video/webm",
+            include_bytes!("../../../../tests/fixtures/small.webm"),
+        ),
+        (
+            "animation.gif",
+            "image.gif",
+            "image/gif",
+            include_bytes!("../../../../tests/fixtures/small.gif"),
+        ),
+        (
+            "@everyone.txt",
+            "attachment.txt",
+            "text/plain",
+            "Plain text 🎵\n".as_bytes(),
+        ),
+        (
+            "summary.csv",
+            "attachment.csv",
+            "text/csv",
+            b"key,value\nexample,2\n",
+        ),
+        (
+            "private title.pdf",
+            "attachment.pdf",
+            "application/pdf",
+            b"%PDF-1.5\n% sample\n%%EOF",
+        ),
+        (
+            "song.mp3",
+            "audio.mp3",
+            "audio/mpeg",
+            b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\0",
+        ),
+        (
+            "song.wav",
+            "audio.wav",
+            "audio/wav",
+            b"RIFF\x08\0\0\0WAVEfmt ",
+        ),
+        (
+            "song.ogg",
+            "audio.ogg",
+            "audio/ogg",
+            b"OggS\0\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x08OpusHead",
+        ),
+        (
+            "program.exe",
+            "attachment.bin",
+            "application/octet-stream",
+            b"MZ fixture",
+        ),
+        (
+            "private name.WEBP",
+            "image.webp",
+            "image/webp",
+            b"RIFF\x10\0\0\0WEBP",
+        ),
+        ("poster.avif", "image.avif", "image/avif", b"avif sample"),
+        ("picture.heic", "image.heic", "image/heic", b"heic sample"),
+        ("picture.heif", "image.heif", "image/heif", b"heif sample"),
+        ("chart.svg", "image.svg", "image/svg+xml", b"<svg/>"),
+        ("movie.mkv", "video.mkv", "video/x-matroska", b"mkv sample"),
+        ("movie.m4v", "video.m4v", "video/mp4", b"m4v sample"),
+        ("song.m4a", "audio.m4a", "audio/mp4", b"m4a sample"),
+        ("song.flac", "audio.flac", "audio/flac", b"fLaC"),
+        (
+            "prefix.bin",
+            "attachment.bin",
+            "application/octet-stream",
+            b"\xff\xd8other bytes",
+        ),
+        ("empty", "attachment.bin", "application/octet-stream", b""),
+        (
+            "sample.sh",
+            "attachment.bin",
+            "application/octet-stream",
+            b"fixture only",
+        ),
+        (
+            "unknown.txt",
+            "attachment.txt",
+            "text/plain",
+            b"withheld\0\xff",
+        ),
+        (
+            "not-an-image.png",
+            "image.png",
+            "image/png",
+            b"not an image",
+        ),
+        ("raw.mp4", "video.mp4", "video/mp4", b"unrecognized data"),
+        (
+            "a.b.custom",
+            "attachment.bin",
+            "application/octet-stream",
+            b"\x00\xfftest",
+        ),
+        (
+            "untitled",
+            "attachment.bin",
+            "application/octet-stream",
+            b"no suffix",
+        ),
+    ];
+    for &(name, filename, mime, data) in files {
+        let f = Fixture::new().await;
+        f.admit(now_seconds());
+        let (vm, args) = Vm::named(name, data.to_vec());
+        let mut raw = posted();
+        raw["content"] = "".into();
+        let mut file =
+            json!({"id":"201","filename":filename,"content_type":mime,"size":data.len()});
+        if matches!(filename, "video.mp4" | "video.mov") {
+            file["width"] = 1280.into();
+            file["height"] = 720.into();
+        } else if mime.starts_with("video/") || mime == "image/gif" {
+            file["width"] = 320.into();
+            file["height"] = 180.into();
+        }
+        raw["attachments"] = json!([file]);
+        f.responses([Some((429, json!({"retry_after":0}))), Some((200, raw))]);
+        let result = f
+            .send_image(vm.clone(), args.clone(), BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "posted", "{name}: {result}");
+        assert_eq!(f.call(&args).await, result);
+        assert_eq!(vm.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.journal.entries(f.route(), PARENT, 0, 10).unwrap()[0].1["attachment_sha256"],
+            format!("{:x}", Sha256::digest(data))
+        );
+        let state = f.state.lock().unwrap();
+        assert_eq!(state.uploads.len(), 2);
+        for upload in &state.uploads {
+            assert_upload(upload, "", filename, mime, data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn discord_decides_size_and_type_and_refusals_are_durable() {
+    for (status, code, expected) in [
+        (413, 0, "too_large"),
+        (400, 40005, "too_large"),
+        (400, 50045, "too_large"),
+        (400, 50046, "invalid_file"),
+        (400, 50110, "invalid_file"),
+        (400, 50123, "invalid_file"),
+        (415, 0, "invalid_file"),
+        (400, 50035, "invalid"),
+    ] {
+        let f = Fixture::new().await;
+        f.admit(now_seconds());
+        f.responses([Some((
+            status,
+            json!({"code":code,"message":"withheld raw server response"}),
+        ))]);
+        let bytes = b"\0\xffany bytes";
+        let (vm, args) = Vm::named("odd.exe", bytes.to_vec());
+        let result = f
+            .send_image(vm.clone(), args.clone(), BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(result, refused(expected));
+        {
+            let state = f.state.lock().unwrap();
+            assert_eq!(state.uploads.len(), 1);
+            assert_upload(
+                &state.uploads[0],
+                "",
+                "attachment.bin",
+                "application/octet-stream",
+                bytes,
+            );
+        }
+        let f = f.restart().await;
+        assert_eq!(f.call(&args).await, result);
+        assert!(f.state.lock().unwrap().uploads.is_empty());
+        assert_eq!(vm.reads.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn upload_over_former_limit_uses_unchanged_bytes_for_a_retry() {
+    let f = Fixture::new().await;
+    f.admit(now_seconds());
+    let mut bytes = vec![0u8; crate::media::MAX_SOURCE_BYTES + 1];
+    for (i, chunk) in bytes.chunks_mut(4093).enumerate() {
+        chunk.fill(i as u8);
+    }
+    let (vm, args) = Vm::named("large.dat", bytes.clone());
+    let mut raw = confirmed("");
+    raw["attachments"] = json!([{"id":"205","filename":"attachment.bin","size":bytes.len(),"content_type":"application/octet-stream"}]);
+    f.responses([Some((429, json!({"retry_after":0}))), Some((200, raw))]);
+    let result = f
+        .send_image(vm.clone(), args.clone(), BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "posted");
+    assert_eq!(f.call(&args).await, result);
+    assert_eq!(vm.reads.load(Ordering::SeqCst), 1);
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.uploads.len(), 2);
+    for upload in &state.uploads {
+        assert_upload(
+            upload,
+            "",
+            "attachment.bin",
+            "application/octet-stream",
+            &bytes,
+        );
+    }
 }

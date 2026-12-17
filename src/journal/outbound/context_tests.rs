@@ -53,16 +53,20 @@ fn reserve_room(j: &Journal, r: &Route, id: &str) {
     );
 }
 
+fn expected_file(filename: &str, mime: &str, width: u32, height: u32) -> ExpectedFile {
+    ExpectedFile {
+        filename: filename.into(),
+        content_type: mime.into(),
+        size: 70,
+        width,
+        height,
+    }
+}
+
 fn upload() -> StagedUpload {
     StagedUpload {
         sha256: [7; 32],
-        file: ExpectedFile {
-            filename: "image.png".into(),
-            content_type: "image/png".into(),
-            size: 70,
-            width: 8,
-            height: 6,
-        },
+        file: expected_file("image.png", "image/png", 8, 6),
     }
 }
 
@@ -639,6 +643,171 @@ fn a_staged_image_is_confirmed_only_by_its_own_metadata_even_after_restart() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn measured_images_keep_their_dimensions_and_only_gif_normalizes_its_mime() {
+    for (name, mime, legacy) in [
+        ("image.png", "image/png", true),
+        ("image.jpg", "image/jpeg", true),
+        ("image.gif", "image/gif", false),
+    ] {
+        let expected = expected_file(name, mime, 8, 6);
+        let mut file = json!({"id":"60", "filename":name, "size":70});
+        assert!(expected.proven_by(&file));
+        file["width"] = 8.into();
+        file["height"] = 6.into();
+        file["content_type"] = mime.into();
+        assert!(expected.proven_by(&file));
+        for variant in [mime.to_ascii_uppercase(), format!("{mime}; version=1")] {
+            file["content_type"] = variant.into();
+            assert_eq!(expected.proven_by(&file), !legacy, "{file}");
+        }
+        file["content_type"] = Value::Null;
+        for (key, wrong) in [("width", json!(7)), ("height", json!(0))] {
+            let mut mismatch = file.clone();
+            mismatch[key] = wrong;
+            assert!(!expected.proven_by(&mismatch), "{mismatch}");
+        }
+    }
+}
+
+#[test]
+fn video_and_document_proofs_allow_optional_unmeasured_dimensions() {
+    for (name, mime) in [
+        ("video.mp4", "video/mp4"),
+        ("video.mov", "video/quicktime"),
+        ("video.webm", "video/webm"),
+        ("attachment.txt", "text/plain"),
+    ] {
+        let expected = expected_file(name, mime, 0, 0);
+        let mut file = json!({"id":"60", "filename":name, "size":70});
+        assert!(expected.proven_by(&file));
+        file["content_type"] = format!("{}; charset=utf-8", mime.to_ascii_uppercase()).into();
+        file["width"] = Value::Null;
+        file["height"] = 1080.into();
+        assert!(expected.proven_by(&file));
+        file["width"] = 1920.into();
+        assert!(expected.proven_by(&file));
+        for wrong in [json!(0), json!(-1), json!("1920"), json!(1.5), json!(true)] {
+            file["height"] = wrong;
+            assert!(!expected.proven_by(&file), "{file}");
+        }
+        file["height"] = Value::Null;
+        for wrong in [
+            json!("application/octet-stream"),
+            json!("image/jpeg"),
+            json!(false),
+        ] {
+            file["content_type"] = wrong;
+            assert!(!expected.proven_by(&file), "{file}");
+        }
+    }
+}
+
+#[test]
+fn a_generic_upload_allows_discord_to_detect_a_concrete_media_type() {
+    let expected = expected_file("attachment.bin", "application/octet-stream", 0, 0);
+    let mut file = json!({"id":"60", "filename":"attachment.bin", "size":70});
+    for detected in [
+        "application/octet-stream",
+        "text/plain; charset=utf-8",
+        "application/vnd.example+zip",
+        "audio/mpeg",
+    ] {
+        file["content_type"] = detected.into();
+        assert!(expected.proven_by(&file), "{file}");
+    }
+    for (key, wrong) in [
+        ("filename", json!("attachment.mp3")),
+        ("size", json!(69)),
+        ("id", json!("060")),
+    ] {
+        let mut mismatch = file.clone();
+        mismatch[key] = wrong;
+        assert!(!expected.proven_by(&mismatch), "{mismatch}");
+    }
+    for invalid in [
+        "",
+        "text",
+        "text/",
+        "/plain",
+        "text/*",
+        "text/plain/zip",
+        "text/bad type",
+    ] {
+        file["content_type"] = invalid.into();
+        assert!(!expected.proven_by(&file), "{file}");
+    }
+}
+
+#[test]
+fn a_late_file_receipt_recovers_an_unknown_send_and_replays_after_restart() {
+    for (name, mime, reported) in [
+        ("video.mp4", "video/mp4", "VIDEO/MP4"),
+        ("video.mp4", "video/mp4", "audio/mp4"),
+        ("video.mp4", "video/mp4", "application/mp4"),
+        ("video.webm", "video/webm", "audio/webm"),
+        ("video.m4v", "video/mp4", "video/x-m4v"),
+        ("audio.m4a", "audio/mp4", "audio/x-m4a"),
+        ("audio.flac", "audio/flac", "audio/x-flac"),
+        ("video.mkv", "video/x-matroska", "video/matroska"),
+        ("audio.ogg", "audio/ogg", "video/ogg"),
+        ("audio.wav", "audio/wav", "audio/x-wav"),
+        ("audio.ogg", "audio/ogg", "application/ogg"),
+        ("attachment.csv", "text/csv", "text/plain; charset=utf-8"),
+        ("attachment.md", "text/markdown", "TEXT/PLAIN"),
+        ("attachment.json", "application/json", "text/plain"),
+        ("attachment.bin", "application/octet-stream", "image/webp"),
+    ] {
+        let (dir, j, r) = setup();
+        admit(&j, &r);
+        reserve_room(&j, &r, FIRST);
+        let staged = StagedUpload {
+            sha256: [7; 32],
+            file: expected_file(name, mime, 0, 0),
+        };
+        assert!(start_room(&j, &r, FIRST, Some(&staged)));
+        drop(j);
+
+        let j = Journal::open(&dir.path().join("state")).unwrap();
+        let mut file = json!({"id":"60", "filename":name, "size":71, "content_type":reported,
+            "width":320, "height":240});
+        let echo = |j: &Journal, message: &str, file: &Value| {
+            j.record_post_with_files(
+                &r,
+                "own",
+                &filtered_echo(&r, message),
+                Some(FIRST),
+                Some(&json!([file])),
+                NOW,
+            )
+            .unwrap()
+        };
+        echo(&j, "50", &file);
+        assert_eq!(
+            j.reserve_context_send(&r, None, &CONTEXT, FIRST, "room", NOW)
+                .unwrap(),
+            Some(json!({"state":"unknown"}))
+        );
+        file["size"] = 70.into();
+        if name != "attachment.bin" {
+            let mut mismatch = file.clone();
+            mismatch["content_type"] = "image/jpeg".into();
+            echo(&j, "52", &mismatch);
+        }
+        echo(&j, "51", &file);
+        drop(j);
+
+        let j = Journal::open(&dir.path().join("state")).unwrap();
+        let replay = j
+            .reserve_context_send(&r, None, &CONTEXT, FIRST, "room", NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay["state"], "posted");
+        assert_eq!(replay["message_id"], "51");
+        assert_eq!(replay["context_state"], "filtered");
     }
 }
 
