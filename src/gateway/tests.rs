@@ -12,6 +12,40 @@ const TOKEN: &str = "fixture-token";
 const SESSION: &str = "fixture-session";
 type Peer = WebSocketStream<TcpStream>;
 
+#[test]
+fn reaction_intent_drops_unrouted_payloads_before_buffering_but_advances_resume_cursor() {
+    let mut state = State::default();
+    state.reaction_routes.insert("81".into(), "80".into());
+    let ready = serde_json::from_value(json!({"op":0,"s":1,"t":"READY","d":{
+        "user":{"id":"123"},"session_id":SESSION,"resume_gateway_url":GATEWAY
+    }}))
+    .unwrap();
+    state.dispatch(&Gateway::Discord, ready).unwrap();
+    let mut seq = 1;
+    for kind in [
+        "MESSAGE_REACTION_ADD",
+        "MESSAGE_REACTION_REMOVE",
+        "MESSAGE_REACTION_REMOVE_EMOJI",
+        "MESSAGE_REACTION_REMOVE_ALL",
+    ] {
+        for (guild, channel) in [("80", "81"), ("80", "82"), ("81", "81")] {
+            seq += 1;
+            let raw = json!({"op":0,"s":seq,"t":kind,"d":{"guild_id":guild,"channel_id":channel}});
+            for _ in 0..2 {
+                state
+                    .dispatch(
+                        &Gateway::Discord,
+                        serde_json::from_value(raw.clone()).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending.pop_front().unwrap().kind, kind);
+        assert_eq!(state.sequence(), Some(seq));
+    }
+}
+
 struct Fixture {
     listener: TcpListener,
     endpoint: String,
@@ -173,7 +207,7 @@ async fn heartbeat_and_filtered_dispatch_continue_with_full_intake() {
     let (mut peer, auth) = fixture.accept(60_000).await;
     assert_eq!(auth["op"], 2);
     assert_eq!(auth["d"]["token"], TOKEN);
-    assert_eq!(auth["d"]["intents"], 33_281);
+    assert_eq!(auth["d"]["intents"], 34_305);
     assert_eq!(auth["d"]["compress"], false);
     assert!(auth["d"]["properties"]["os"].is_string());
     fixture.ready(&mut peer).await;

@@ -116,6 +116,8 @@ target/debug/amused-discord --config /etc/amused-discord/config.toml --state-dir
 
 The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart the provider drains unexpired journal entries in order per channel. It logs the possible gap since the previous checkpoint. It does not automatically backfill Discord history for that gap. Use `discord.read` to inspect missed activity.
 
+The provider requests `GUILD_MESSAGE_REACTIONS` on Identify. No new configuration or privileged intent is needed. Human reactions on the bot’s posts in configured channels and threads wake the corresponding side chat in [ten-second batches](DESIGN.md#live-reactions). The provider checks ownership separately for each reactor. Removing a delivered reaction wakes the chat again. History counts do not identify reactors or confer approval.
+
 The provider renders each `SKILL.md` from its [main template](skills/amused-discord/SKILL.template.md) or [public agent template](skills/amused-discord-public-agents/SKILL.template.md) and [shared instructions](skills/shared). Edit shared mechanics once in those fragments. The templates alone are incomplete. Rebuild and restart the provider to install the complete files.
 
 On each broker connection the provider installs the public agent skill first, then the main skill. It publishes its catalog only after both transfers are confirmed. Before delivery it checks Discord access, re-reads messages that carry text and checks that Muse still acknowledges the catalog. Use `amused status` to check that Muse acknowledged each command listed above. SIGTERM or Ctrl-C stops the socket reader and allows up to six seconds for buffered events to reach the journal.
@@ -124,7 +126,7 @@ If a human corrects a message before its first delivery, Muse receives one creat
 
 The SQLite journal lives in the private `--state-dir` (default `/var/lib/amused-discord`). Preserve it across restarts and token rotations for the same bot. Use a separate directory for a different bot. The queue holds up to 128 envelopes per channel. Pending work expires after 15 minutes. A confirmed send removes the queued body. A lost acknowledgement or restart during a send records an unknown outcome and advances the queue. The provider retries confirmed unsent work. Settled delivery metadata is retained for seven days. Inspect the service journal for gaps, expiry and unknown deliveries.
 
-Before upgrading, stop the provider and back up the complete private state directory. Startup migrates the journal to schema 7. Keep the backup for rollback. Older binaries cannot open the upgraded journal. Reconcile posts made since the backup before restoring it to prevent duplicate sends.
+Before upgrading, stop the provider and back up the complete private state directory. Startup migrates the journal to schema 8. Keep the backup for rollback. Older binaries cannot open the upgraded journal. Reconcile posts made since the backup before restoring it to prevent duplicate sends.
 
 Keep the same `send_id` and arguments across retries. After a timeout, use `discord.read` with only `channel_id` and `send_id`. A `pending` or `unknown` attempt may have reached Discord. A matching own-post event can resolve it after restart. Never start a replacement on an uncertain outcome. A lookup with `reply_to` pages through attempts that cite that source or use it as a visible reply parent. It also includes observed replies without a matching send UUID.
 

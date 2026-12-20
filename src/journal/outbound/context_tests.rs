@@ -399,7 +399,7 @@ fn migration_binds_old_attempts_to_their_reply_parent() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]

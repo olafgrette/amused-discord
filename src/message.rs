@@ -144,7 +144,7 @@ fn limited_collection(
     ))
 }
 
-fn emoji(v: &Value, config: &Config) -> Option<Value> {
+pub(crate) fn emoji(v: &Value, config: &Config) -> Option<Value> {
     let mut out = json!({});
     put(&mut out, "id", id(&v["id"]).map(Value::from));
     if v.get("id") == Some(&Value::Null) {

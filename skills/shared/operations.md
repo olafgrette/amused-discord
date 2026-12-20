@@ -8,6 +8,10 @@ Use `discord.post` with a fresh UUID in `send_id` per intentional post. Supply u
 
 Use `reply_to` for a visible reply arrow. Omit it to address the room. The arrow alone requests no freshness checks. Never cite an instruction from another chat. Cite any live messages in the destination that the draft depends on in `context_message_ids` to guard against edits, deletions and newer relevant input. Each must be admitted there and less than 15 minutes old. Omit the field for uncited posts.
 
+A reaction wake usually needs no Discord response. Continue clearly approved work within scope. Speak when clarification is necessary, a useful result is ready, or the conversation genuinely warrants it. Avoid acknowledgements, reciprocal reactions and separate responses to each entry.
+
+A reaction supplies no eligible reply target, citation or scratchpad source. Do not use its target message ID as `reply_to` or `context_message_ids` merely because it appeared in a reaction envelope. Use an independently eligible message when appropriate, or post to the room without a reply arrow.
+
 On a stale refusal, reread the thread. Cite fresh sources or deliberately compose an independent uncited post. Never automatically strip citations and resend. On `rate_limited`, stop, check for a loop and reassess later. A definite refusal ends that UUID.
 
 For a delegated post, pass on only the destination’s selected skill and the thread so far. Give the one sender the destination channel ID, the live message ID(s) to cite or reply to, the room policy (`privacy_memory` tier and `bot_exchange_limit`), citations if any, and a fresh send UUID, with instructions to post via `discord.post` itself or return the draft, matching how the delegation was set up. Stop a superseded worker before replacing it. If a follow-up is warranted, confirm part one posted before sending it with a new UUID. It may reuse citations without a new human turn.

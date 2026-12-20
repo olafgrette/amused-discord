@@ -1282,7 +1282,7 @@ fn schema_six_preserves_linkage_notes_pending_work_and_legacy_standalones() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     for table in [
         "proactive_activity",
         "proactive_schedules",

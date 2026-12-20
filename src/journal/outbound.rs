@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 7, "unknown Discord journal schema");
+    ensure!(version <= 8, "unknown Discord journal schema");
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS reply_targets (
             envelope_id INTEGER PRIMARY KEY REFERENCES envelopes(id) ON DELETE CASCADE,
@@ -128,7 +128,10 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
              DROP TABLE IF EXISTS proactive_channel_charges;
              DROP TABLE IF EXISTS proactive_offers;",
         )?;
-        tx.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        reactions::initialize(&tx)?;
+        tx.pragma_update(None, "user_version", 8)?;
     }
     tx.commit()?;
     Ok(())
@@ -1062,6 +1065,13 @@ pub(super) fn apply_change(
     now: i64,
 ) -> Result<()> {
     let message = body["message_id"].as_str().context("missing message ID")?;
+    reactions::target_changed(
+        tx,
+        route,
+        message,
+        body["event"] == "delete" || body["context_state"] == "filtered",
+        now,
+    )?;
     if let Some(old) = post(tx, route, message)?
         && body["author_id"].as_str().is_none_or(|id| id == old.author)
     {

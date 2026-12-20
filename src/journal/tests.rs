@@ -7,6 +7,226 @@ use uuid::Uuid;
 
 const NOW: i64 = 1_767_225_600;
 
+fn reaction_add(user: &str) -> reactions::Change<'_> {
+    reactions::Change::Add {
+        user,
+        key: "👍",
+        emoji: json!({"id":null,"name":"👍"}),
+        burst: false,
+    }
+}
+
+#[test]
+fn reaction_batches_span_targets_but_never_cross_routes_or_change_message_history() {
+    let (root, j, room) = setup();
+    let other = route("8100", 2);
+    let add = |message, user, at| {
+        j.reaction(&room, message, reaction_add(user), NOW + at)
+            .unwrap()
+    };
+    add("20", "30", 0);
+    add("20", "30", 5);
+    add("20", "31", 6);
+    add("21", "31", 9);
+    assert!(j.peek(&room, NOW + 9).unwrap().is_none());
+    assert!(j.peek(&other, NOW + 10).unwrap().is_none());
+    let j = j.reopen_for_test(&root.path().join("state"));
+    let batch = head(&j, &room, NOW + 10);
+    assert_eq!(batch.body["event"], "reactions");
+    let changes = &batch.body["targets"]["20"];
+    assert_eq!(changes.as_array().unwrap().len(), 2);
+    assert_eq!(changes[0]["observed_at_unix"], NOW);
+    assert_eq!(batch.body["targets"]["21"][0]["user_id"], "31");
+    assert!(j.claim_item(&room, &batch, NOW + 10).unwrap());
+    j.accept(batch.id, "m1", NOW + 10).unwrap();
+    j.reaction(&room, "20", reaction_add("30"), NOW + 11)
+        .unwrap();
+    assert!(j.peek(&room, NOW + 21).unwrap().is_none());
+    assert_eq!(
+        j.target_state(&room, "20", NOW + 21).unwrap(),
+        "unavailable"
+    );
+    assert_eq!(
+        j.db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_observations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn reaction_withdrawals_cancel_pending_and_survive_an_uncertain_delivery() {
+    use reactions::Change::Clear;
+    let (root, j, room) = setup();
+    // Crash recovery records the real restart time.
+    let now = crate::now_seconds();
+    j.reaction(&room, "20", reaction_add("30"), now).unwrap();
+    j.reaction(&room, "20", Clear { key: None }, now + 2)
+        .unwrap();
+    assert!(j.peek(&room, now + 15).unwrap().is_none());
+    j.reaction(&room, "20", reaction_add("30"), now + 20)
+        .unwrap();
+    let old = head(&j, &room, now + 30);
+    j.reaction(&room, "20", Clear { key: None }, now + 31)
+        .unwrap();
+    assert!(!j.claim_item(&room, &old, now + 32).unwrap());
+    assert!(j.peek(&room, now + 45).unwrap().is_none());
+    j.reaction(&room, "20", reaction_add("30"), now + 50)
+        .unwrap();
+    let batch = head(&j, &room, now + 60);
+    assert!(j.claim_item(&room, &batch, now + 60).unwrap());
+    j.reaction(&room, "20", Clear { key: None }, now + 61)
+        .unwrap();
+    let j = j.reopen_for_test(&root.path().join("state"));
+    assert!(j.peek(&room, now + 70).unwrap().is_none());
+    let removal = head(&j, &room, now + 71);
+    assert_eq!(removal.body["targets"]["20"][0]["action"], "remove");
+    assert!(j.claim_item(&room, &removal, now + 71).unwrap());
+    j.settle(removal.id, Delivery::Retry, now + 71).unwrap();
+    assert_eq!(head(&j, &room, now + 73).id, removal.id);
+    j.reaction(&room, "20", reaction_add("30"), now + 74)
+        .unwrap();
+    assert!(j.peek(&room, now + 90).unwrap().is_none());
+}
+
+#[test]
+fn reaction_batch_bounds_storms_and_rechecks_an_edited_question_before_claim() {
+    let (_root, j, room) = setup();
+    for i in 100..165 {
+        j.reaction(&room, "20", reaction_add(&i.to_string()), NOW)
+            .unwrap();
+    }
+    let batch = head(&j, &room, NOW + 10);
+    assert_eq!(batch.body["targets"]["20"].as_array().unwrap().len(), 64);
+    assert!(j.claim_item(&room, &batch, NOW + 10).unwrap());
+    j.accept(batch.id, "m1", NOW + 10).unwrap();
+    assert!(j.peek(&room, NOW + 19).unwrap().is_none());
+    let last = head(&j, &room, NOW + 20);
+    assert_eq!(last.body["targets"]["20"][0]["user_id"], "164");
+    let mut edit = envelope(&room, "update", "20");
+    edit["text"] = "A different question?".into();
+    edit["author_is_bot"] = true.into();
+    j.enqueue(&room, "edited", &edit, NOW + 21).unwrap();
+    assert!(!j.claim_item(&room, &last, NOW + 21).unwrap());
+    assert_eq!(row(&j, last.id), Some(("superseded".into(), false)));
+}
+
+#[test]
+fn reaction_edit_during_send_preserves_withdrawals_for_accepted_or_uncertain_wakes() {
+    for outcome in [Delivery::Accepted, Delivery::Unknown] {
+        let (_root, j, room) = setup();
+        j.reaction(&room, "20", reaction_add("30"), NOW).unwrap();
+        let batch = head(&j, &room, NOW + 10);
+        assert!(j.claim_item(&room, &batch, NOW + 10).unwrap());
+        let mut edit = envelope(&room, "update", "20");
+        edit["edited_timestamp"] = "2026-01-01T00:00:11.123456Z".into();
+        edit["author_is_bot"] = true.into();
+        let mut raw = json!({"id":"20","guild_id":room.guild_id,"content":edit["text"],"edited_timestamp":edit["edited_timestamp"]});
+        j.enqueue(
+            &room,
+            &crate::intake::author_revision(&raw, None),
+            &edit,
+            NOW + 11,
+        )
+        .unwrap();
+        j.settle(batch.id, outcome, NOW + 12).unwrap();
+        let update = head(&j, &room, NOW + 12);
+        assert!(j.claim_item(&room, &update, NOW + 12).unwrap());
+        j.accept(update.id, "m1", NOW + 12).unwrap();
+        j.reaction(
+            &room,
+            "20",
+            reactions::Change::Clear { key: None },
+            NOW + 13,
+        )
+        .unwrap();
+        let withdrawal = head(&j, &room, NOW + 23);
+        assert_eq!(withdrawal.body["targets"]["20"][0]["action"], "remove");
+        use reactions::ReactionContext::{Current, Unverified};
+        let check = |raw: &Value| j.reaction_context(&room, raw, None, NOW + 23).unwrap();
+        raw["edited_timestamp"] = Value::Null;
+        assert_eq!(check(&raw), Unverified);
+        raw["edited_timestamp"] = "2026-01-01T00:00:11.123Z".into();
+        assert_eq!(
+            check(&raw),
+            Current {
+                edited: Some(NOW + 11)
+            }
+        );
+        raw["content"] = "Different question".into();
+        assert_eq!(check(&raw), Unverified);
+    }
+}
+
+#[test]
+fn reaction_backpressure_does_not_evict_an_older_message() {
+    let (_root, j, room) = setup();
+    for i in 1..BACKLOG {
+        let create = envelope(&room, "create", &i.to_string());
+        j.enqueue(&room, "new", &create, NOW).unwrap();
+    }
+    j.reaction(&room, "300", reaction_add("30"), NOW).unwrap();
+    let first = head(&j, &room, NOW + 10);
+    let create = envelope(&room, "create", "299");
+    j.enqueue(&room, "new", &create, NOW + 11).unwrap();
+    assert_eq!(head(&j, &room, NOW + 11).id, first.id);
+    assert_eq!(row(&j, first.id), Some(("pending".into(), true)));
+    assert!(j.claim_item(&room, &first, NOW + 11).unwrap());
+    j.accept(first.id, "m1", NOW + 11).unwrap();
+    let _ = j.peek(&room, NOW + 12).unwrap();
+    assert_eq!(
+        j.db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM envelopes WHERE event='reactions' AND state='pending'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn reaction_retry_after_edit_cannot_answer_the_replacement_question() {
+    let (_root, j, room) = setup();
+    for id in ["20", "21"] {
+        j.reaction(&room, id, reaction_add("30"), NOW).unwrap();
+    }
+    let batch = head(&j, &room, NOW + 10);
+    assert!(j.claim_item(&room, &batch, NOW + 10).unwrap());
+    let mut edit = envelope(&room, "update", "20");
+    edit["author_is_bot"] = true.into();
+    j.enqueue(&room, "new question", &edit, NOW + 11).unwrap();
+    j.settle(batch.id, Delivery::Retry, NOW + 12).unwrap();
+    assert_eq!(row(&j, batch.id), Some(("superseded".into(), false)));
+    let update = head(&j, &room, NOW + 13);
+    assert_eq!(update.body["event"], "update");
+    assert!(j.claim_item(&room, &update, NOW + 13).unwrap());
+    j.accept(update.id, "m2", NOW + 13).unwrap();
+    let next = head(&j, &room, NOW + 14);
+    assert!(next.body["targets"].get("20").is_none());
+    assert_eq!(next.body["targets"]["21"][0]["user_id"], "30");
+}
+
+#[test]
+fn discarded_reaction_target_does_not_lose_a_sibling_and_pending_state_expires() {
+    let (_root, j, room) = setup();
+    for message in ["20", "21"] {
+        j.reaction(&room, message, reaction_add("30"), NOW).unwrap();
+    }
+    let batch = head(&j, &room, NOW + 10);
+    j.discard_reaction_target(batch.id, "20", None, NOW + 10)
+        .unwrap();
+    let next = head(&j, &room, NOW + 10);
+    assert_ne!(next.id, batch.id);
+    assert!(next.body["targets"].get("20").is_none());
+    assert_eq!(next.body["targets"]["21"][0]["user_id"], "30");
+    assert!(j.peek(&room, NOW + LIFETIME).unwrap().is_none());
+}
+
 #[test]
 fn a_confirmed_image_refusal_survives_restart_and_changes_the_next_claim() {
     let (root, journal, route) = setup();

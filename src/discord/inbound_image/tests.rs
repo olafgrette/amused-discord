@@ -80,8 +80,10 @@ impl Fixture {
     async fn view(&self, item: &Item, steps: Vec<Step>) -> DeliveryView {
         let route = &self.discord.config.routes["81"];
         timeout(Duration::from_secs(5), async {
-            let (view, ()) =
-                tokio::join!(self.discord.delivery_view(route, item), self.serve(steps));
+            let (view, ()) = tokio::join!(
+                self.discord.delivery_view(&self.journal, route, item),
+                self.serve(steps)
+            );
             view
         })
         .await

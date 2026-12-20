@@ -14,6 +14,7 @@ use crate::config::{Config, Route, valid_id};
 use crate::discord::Discord;
 use crate::gateway::Dispatch;
 use crate::journal::Journal;
+use crate::journal::reactions::Change;
 use crate::message::{finish_projection, project, project_fields};
 
 fn id(value: &Value) -> Option<&str> {
@@ -47,7 +48,7 @@ fn edit_time(value: &Value) -> Option<String> {
     Some(parse_edit(s).map_or_else(|| s.to_owned(), |time| time.to_string()))
 }
 
-fn truncated_to_millis(queued: &Value, rest: &Value) -> bool {
+pub(crate) fn truncated_to_millis(queued: &Value, rest: &Value) -> bool {
     let (Some(mut precise), Some(observed)) = (
         queued.as_str().and_then(parse_edit),
         rest.as_str().and_then(parse_edit),
@@ -137,7 +138,7 @@ pub(crate) fn precise_delivery_revision(
     Some(precise)
 }
 
-fn revision_at(
+pub(crate) fn revision_at(
     raw: &Value,
     reply_to: Option<&str>,
     guild: Option<&str>,
@@ -297,6 +298,82 @@ struct Intake<'a> {
 }
 
 impl Intake<'_> {
+    fn reaction(&self, kind: &str, raw: &Value) -> Result<()> {
+        let Some(message) = id(&raw["message_id"]) else {
+            return Ok(());
+        };
+        let apply = |change| self.journal.reaction(self.route, message, change, self.now);
+        if kind == "MESSAGE_REACTION_REMOVE_ALL" {
+            return apply(Change::Clear { key: None });
+        }
+        // A custom emoji can be renamed or deleted. Match it by ID alone.
+        let key = match &raw["emoji"]["id"] {
+            Value::Null => raw["emoji"]["name"].as_str().and_then(|name| {
+                // Discord allows single regional indicators as voting options.
+                if matches!(name.chars().next(), Some('🇦'..='🇿')) && name.chars().count() == 1
+                {
+                    Some(name)
+                } else {
+                    emojis::get(name).map(|e| e.as_str())
+                }
+            }),
+            value => id(value),
+        };
+        let Some(key) = key else { return Ok(()) };
+        if kind == "MESSAGE_REACTION_REMOVE_EMOJI" {
+            return apply(Change::Clear { key: Some(key) });
+        }
+        let Some(user) = id(&raw["user_id"]).filter(|u| *u != self.bot_id) else {
+            return Ok(());
+        };
+        let burst = match (raw.get("burst"), raw.get("type")) {
+            (None, None) => false,
+            (Some(Value::Bool(b)), None) => *b,
+            (flag, Some(t))
+                if matches!(t.as_u64(), Some(0 | 1)) && flag.is_none_or(|f| f == (t == 1)) =>
+            {
+                t == 1
+            }
+            _ => return Ok(()),
+        };
+        if kind == "MESSAGE_REACTION_REMOVE" {
+            return apply(Change::Remove { user, key, burst });
+        }
+        let actor = &raw["member"]["user"];
+        if kind != "MESSAGE_REACTION_ADD"
+            || actor["id"] != user
+            || actor.get("bot").is_some_and(|v| v != false)
+            || actor.get("system").is_some_and(|v| v != false)
+            || raw
+                .get("message_author_id")
+                .is_some_and(|v| v != self.bot_id)
+        {
+            return Ok(());
+        }
+        // Discord may omit the target author. Require our own receipt in
+        // that case. Delivery independently checks the live REST author.
+        if raw.get("message_author_id").is_none()
+            && self.journal.post_author(self.route, message)?.as_deref() != Some(self.bot_id)
+        {
+            return Ok(());
+        }
+        let Some(emoji) = crate::message::emoji(&raw["emoji"], self.config) else {
+            return Ok(());
+        };
+        if emoji["name"]
+            .as_str()
+            .is_some_and(|s| s.chars().count() > 32)
+        {
+            return Ok(());
+        }
+        apply(Change::Add {
+            user,
+            emoji,
+            key,
+            burst,
+        })
+    }
+
     fn delete(&self, message_id: &str) -> Result<()> {
         // Discord's ID-only deletes can name a webhook or another withheld
         // message. Only an admitted body in this chat establishes its origin.
@@ -506,6 +583,10 @@ pub async fn run(
             {
                 intake.withdraw_notes(raw, message_id)?;
             }
+            continue;
+        }
+        if dispatch.kind.starts_with("MESSAGE_REACTION_") {
+            intake.reaction(&dispatch.kind, raw)?;
             continue;
         }
         if dispatch.kind == "MESSAGE_DELETE_BULK" {

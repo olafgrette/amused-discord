@@ -18,6 +18,7 @@ mod fetch_attachment;
 mod inbound_image;
 mod mutation;
 mod outbox;
+mod reactions;
 mod recovery;
 pub(crate) mod scratchpad;
 mod send;
@@ -52,6 +53,7 @@ pub(crate) enum DeliveryView {
         state: &'static str,
         edited_at: Option<String>,
     },
+    DiscardReactionTarget(String, Option<i64>),
     Wait,
 }
 
@@ -312,6 +314,7 @@ impl Discord {
     /// permission grant, or the privacy policy that first admitted its text.
     pub(crate) async fn delivery_view(
         &self,
+        journal: &Journal,
         route: &Route,
         item: &crate::journal::Item,
     ) -> DeliveryView {
@@ -334,6 +337,11 @@ impl Discord {
                 let required = send | (1 << 15); // ATTACH_FILES
                 if permissions & required != required {
                     return Err(Failure::Forbidden);
+                }
+                if queued["event"] == "reactions" {
+                    return self
+                        .reaction_view(journal, route, queued, &bot, deadline)
+                        .await;
                 }
                 if queued.get("text").is_none() {
                     return Ok(DeliveryView::Ready {

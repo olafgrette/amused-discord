@@ -98,6 +98,7 @@ class DiscordPeer:
         await ws.send(json.dumps({"op": 10, "d": {"heartbeat_interval": 500}}))
         hello = json.loads(await ws.recv())
         assert hello["op"] == 2 and hello["d"]["token"] == "offline.fixture"
+        assert hello["d"]["intents"] == 34_305
         self.seq = 1
         origin = f"ws://127.0.0.1:{ws.local_address[1]}"
         await ws.send(json.dumps({"op": 0, "s": 1, "t": "READY", "d": {
@@ -275,6 +276,9 @@ class DiscordPeer:
                     writer.close()
                     await writer.wait_closed()
                     return
+            elif path.endswith("/reactions/%F0%9F%91%8D") and method == "GET":
+                assert query == {"type": ["0"], "after": ["8299"], "limit": ["1"]}
+                body = [{"id": "8300"}]
             elif path.startswith(f"/channels/{channel}/messages/"):
                 key = (channel, path.split("/")[-1])
                 if hook := self.before_fetch.pop(key, None):
@@ -361,6 +365,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_update_with_truncated_rest_timestamp(self):
         await self.run_fixture(case="truncated_edit")
+
+    async def test_reactions_to_own_posts(self):
+        await self.run_fixture(case="reactions", guild_options='privacy_memory = {"8100" = "friends"}\n')
 
     async def test_custom_skill_on_broker_reconnect(self):
         for name in (None, "amused-discord-testing", "123", "on", "a" * 64):
@@ -578,7 +585,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 # Muse receives the message but returns an invalid acknowledgement.
                 lost = msg.get("text") in ("lost receipt", "lost image receipt")
                 response = {} if lost else {
-                    "session_id": session_id, "is_thread": True, "message_id": "m-" + msg["message_id"],
+                    "session_id": session_id, "is_thread": True,
+                    "message_id": "m-" + (str(time.monotonic_ns()) if msg["event"] == "reactions" else msg["message_id"]),
                 }
                 return {"ok": True, "response": response}
 
@@ -700,6 +708,35 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
         with (patch.object(api, "session", return_value=Muse()),
               patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
+            if case == "reactions":
+                async with process() as (ws, _), broker(wait_for_gate=False):
+                    question = dict(message(710, "8100", "Run the check?"), author=peer.current_user)
+                    await peer.create(ws, question)
+                    self.assertEqual((await chats.get())["event"], "posted")
+                    reaction = dict(channel_id="8100", guild_id="8000", message_id=question["id"],
+                                    emoji={"id": None, "name": "👍"}, burst=False, type=0)
+                    for actor in ("8300", "8301", "42", "8500"):
+                        await peer.gateway_event(ws, "MESSAGE_REACTION_ADD", dict(
+                            reaction, user_id=actor, message_author_id="42",
+                            member={"user": {"id": actor, "bot": actor in ("42", "8500")}}))
+                    fence = message(711, "8100", "carry on")
+                    await peer.create(ws, fence)
+                    self.assertEqual((await asyncio.wait_for(chats.get(), 6))["message_id"], fence["id"])
+                    wake = await asyncio.wait_for(chats.get(), 16)
+                    self.assert_policy(wake, "friends", 6)
+                    self.assertEqual(wake["event"], "reactions")
+                    self.assertNotIn("is_owner_message", wake)
+                    target, = wake["targets"]
+                    self.assertEqual((target["message_id"], target["text"]), (question["id"], question["content"]))
+                    self.assertEqual([(c["action"], c["user_id"], c["is_owner"]) for c in target["changes"]],
+                                     [("add", "8300", True), ("add", "8301", False)])
+                    await peer.gateway_event(ws, "MESSAGE_REACTION_REMOVE", dict(reaction, user_id="8300"))
+                    withdrawal = await asyncio.wait_for(chats.get(), 16)
+                    change, = withdrawal["targets"][0]["changes"]
+                    self.assertEqual((change["user_id"], change["is_owner"], change["action"]),
+                                     ("8300", True, "remove"))
+                    self.assertEqual(peer.posts, [])
+                return
             if case == "truncated_edit":
                 async with process() as (ws, _), broker(wait_for_gate=False):
                     async def expect(kind, row):
