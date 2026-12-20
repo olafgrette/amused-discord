@@ -67,23 +67,14 @@ if case.startswith("short-palette"):
 elif case.startswith("indexed-"):
     name = case.removesuffix("-expected").removesuffix("-rgba-size")
     size = {
-        "indexed-orient": (3, 1), "indexed-preview": (2048, 1280),
-        "indexed-orient-inline": (1536, 1024), "indexed-orient-outbound": (3200, 2048),
-        "indexed-orient-profile": (16, 12), "indexed-orient-preview": (2048, 1280),
+        "indexed-orient": (3, 1), "indexed-orient-profile": (16, 12),
+        "indexed-orient-avatar": (3200, 2048), "indexed-orient-avatar-profile": (3200, 2048),
     }[name]
     rng = random.Random(103)
     indexed = Image.frombytes("P", size, rng.randbytes(size[0] * size[1]))
     indexed.putpalette(rng.randbytes(3 * 256))
     alpha = bytes(range(256))
-    if name.endswith("-preview"):
-        options = {"exif": exif} if "orient" in name else {}
-        data = save(indexed, "PNG", transparency=alpha, **options)
-        if case.endswith("-expected"):
-            rgba = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
-            rgba = rgba.resize(tuple(map(int, sys.argv[2:])), Image.Resampling.LANCZOS)
-            rgba.info.clear()
-            data = save(rgba, "PNG")
-    elif name == "indexed-orient-profile":
+    if name.endswith("-profile"):
         profile = swapped_profile()
         data = save(indexed, "PNG", transparency=alpha, icc_profile=profile, exif=exif)
         if case.endswith("-expected"):
@@ -107,18 +98,10 @@ elif case.startswith("indexed-"):
         else:
             tags.add_text("parameters", "private rotation metadata")
             data = save(indexed, "PNG", transparency=alpha, pnginfo=tags, exif=exif) + b"private trailer"
-elif case == "outbound-jpeg-orient":
+elif case == "avatar-jpeg-orient":
     size = (4000, 3000)
     photo = Image.frombytes("RGB", size, random.Random(31).randbytes(size[0] * size[1] * 3))
     data = save(photo, "JPEG", quality=75, subsampling=2, exif=exif)
-elif case.startswith("inline-photo-"):
-    photo = Image.frombytes("RGB", (200, 150), random.Random(31).randbytes(200 * 150 * 3))
-    photo = photo.resize((2000, 1500), Image.Resampling.BICUBIC)
-    if "orient" in case:
-        data = save(photo, "JPEG", quality=85, exif=exif)
-    else:
-        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-        data = save(photo, "JPEG", quality=85, icc_profile=profile)
 elif case.startswith("cicp-"):
     coding = bytes([1, 13, 0, 1] if case != "cicp-hdr" else [9, 16, 0, 1])
     tag = chunk(b"cICP", coding)
@@ -170,8 +153,6 @@ elif case == "png-extra-rows" or case == "png-short-zlib":
     data = data[:pos] + chunk(b"IDAT", rebuilt) + data[pos + 12 + length:]
 elif case == "png-oversize":
     data = data[:8] + chunk(b"IHDR", struct.pack(">IIBBBBB", 4001, 4000, 8, 6, 0, 0, 0)) + data[33:]
-elif case == "large-png-alpha-expected":
-    # Compare every resized color channel and the alpha plane to Pillow's transform.
-    delivered = int(sys.argv[2]), int(sys.argv[3])
-    data = save(picture.resize(delivered, Image.Resampling.LANCZOS), "PNG")
+elif case == "png-over-16mp":
+    data = save(Image.new("1", (4001, 4000)), "PNG")
 sys.stdout.buffer.write(data)

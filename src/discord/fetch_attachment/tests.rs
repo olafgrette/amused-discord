@@ -90,7 +90,7 @@ fn expected(id: &str, bytes: &[u8]) -> Value {
 async fn selects_each_file_by_id_and_returns_only_a_confirmed_content_address() {
     let f = Fixture::new().await;
     let vm = Vm::default();
-    let mut raw = f.message(); // A supported first image remains present.
+    let mut raw = f.message(); // Leave the first attachment in place.
     let mut dirty = png();
     dirty.extend_from_slice(b"private image metadata");
     let cases = [
@@ -115,11 +115,10 @@ async fn selects_each_file_by_id_and_returns_only_a_confirmed_content_address() 
         steps.push(cdn_reply(&raw["attachments"][n + 1], 200, bytes.clone()));
         steps.extend(snapshot(&raw));
         let out = fetch(&f, &vm, Some(id), steps).await;
-        let clean = if *id == "88" { png() } else { bytes.clone() };
-        assert_eq!(out, expected(id, &clean));
+        assert_eq!(out, expected(id, bytes));
         assert_eq!(
             vm.writes.lock().unwrap().last().unwrap(),
-            &(out["vm_path"].as_str().unwrap().to_owned(), clean)
+            &(out["vm_path"].as_str().unwrap().to_owned(), bytes.clone())
         );
     }
 }
@@ -151,6 +150,37 @@ async fn refreshes_only_the_selected_expired_link_and_rechecks_before_upload() {
         json!({"state":"refused","attachment_id":"85","reason":"download_failed"})
     );
     assert_eq!(vm.writes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn redirects_stay_with_the_selected_file_and_short_reads_fail_closed() {
+    let f = Fixture::new().await;
+    let vm = Vm::default();
+    let raw = f.message();
+    let file = &raw["attachments"][0];
+    let mut unsafe_redirect = cdn_reply(file, 302, vec![]);
+    unsafe_redirect.headers = "Location: /channels/81/messages/82\r\n".into();
+    for reply in [unsafe_redirect, cdn_reply(file, 200, png()[..25].to_vec())] {
+        let mut steps = snapshot(&raw);
+        steps.push(reply);
+        steps.extend(snapshot(&raw));
+        assert_eq!(
+            fetch(&f, &vm, Some("85"), steps).await,
+            json!({"state":"refused","attachment_id":"85","reason":"download_failed"})
+        );
+    }
+    assert!(vm.writes.lock().unwrap().is_empty());
+
+    let mut steps = snapshot(&raw);
+    let mut redirect = cdn_reply(file, 307, vec![]);
+    redirect.headers = "Location: ?hm=valid\r\n".into();
+    steps.push(redirect);
+    steps.push(Step::new(&format!("{PATH}?hm=valid"), 200, png()));
+    steps.extend(snapshot(&raw));
+    assert_eq!(
+        fetch(&f, &vm, Some("85"), steps).await,
+        expected("85", &png())
+    );
 }
 
 #[tokio::test]
@@ -268,18 +298,20 @@ async fn refuses_revoked_hidden_missing_or_replaced_targets_before_writing() {
 }
 
 #[tokio::test]
-async fn bounds_batch_work_across_success_failed_validation_and_oversize_files() {
+async fn charges_each_original_byte_once_and_limits_both_batch_and_file_size() {
     let f = Fixture::new().await;
     let vm = Vm::default();
     let mut raw = f.message();
     let large = vec![b'x'; MAX_SOURCE_BYTES];
-    let a = descriptor(&f, "85", "data", "text/csv", large.len());
+    let mut padded = png();
+    padded.resize(MAX_SOURCE_BYTES, 0);
+    let a = descriptor(&f, "85", "photo.png", "image/png", padded.len());
     let b = descriptor(&f, "86", "data", "image/png", large.len());
     let c = descriptor(&f, "87", "data", "text/csv", 1);
     let d = descriptor(&f, "88", "data", "text/csv", MAX_SOURCE_BYTES + 1);
     raw["attachments"] = json!([a, b, c, d]);
     let mut steps = snapshot(&raw);
-    steps.push(cdn_reply(&a, 200, large.clone()));
+    steps.push(cdn_reply(&a, 200, padded.clone()));
     steps.extend(snapshot(&raw));
     steps.extend(snapshot(&raw));
     steps.push(cdn_reply(&b, 200, large.clone()));
@@ -289,12 +321,13 @@ async fn bounds_batch_work_across_success_failed_validation_and_oversize_files()
     let out = fetch(&f, &vm, None, steps).await;
     assert_eq!(
         out,
-        json!({"state":"complete","results":[expected("85",&large),
-        {"state":"refused","attachment_id":"86","reason":"unsupported"},
+        json!({"state":"complete","results":[expected("85",&padded),expected("86",&large),
         {"state":"refused","attachment_id":"87","reason":"batch_limit"},
         {"state":"refused","attachment_id":"88","reason":"too_large"}]})
     );
-    assert_eq!(vm.writes.lock().unwrap().len(), 1);
+    let writes = vm.writes.lock().unwrap();
+    assert_eq!(writes.len(), 2);
+    assert!(writes[0].1 == padded && writes[1].1 == large);
 }
 
 #[tokio::test]
@@ -330,6 +363,12 @@ async fn rejects_caller_paths_invalid_sources_and_malformed_batches_without_uplo
 
     let mut raw = f.message();
     let file = raw["attachments"][0].clone();
+    raw["attachments"][0]["filename"] = Value::Null;
+    assert_eq!(
+        fetch(&f, &vm, Some("85"), snapshot(&raw)).await,
+        json!({"state":"refused","attachment_id":"85","reason":"download_failed"})
+    );
+    raw["attachments"][0] = file.clone();
     raw["attachments"][0]["url"] =
         format!("{}/attachments/81/999/p.png", f.discord.cdn_origin).into();
     assert_eq!(
@@ -460,11 +499,22 @@ async fn transfer_error_and_deadline_hide_uncertain_paths_and_preserve_prior_rec
 }
 
 #[tokio::test]
-async fn image_claims_and_magic_always_require_validation() {
+async fn preserves_image_bytes_regardless_of_metadata_animation_validity_or_claims() {
+    use crate::media::fixture;
+
     let f = Fixture::new().await;
-    let vm = Vm::default();
     let opaque = b"arbitrary bytes".as_slice();
+    let dirty = fixture("png-dirty", &[]);
+    let oriented = fixture("jpeg-orient", &[]);
+    let animation = fixture("apng", &[]);
+    let over_16mp = fixture("png-over-16mp", &[]);
+    let malformed = b"\x89PNG\r\n\x1a\ninvalid";
     for (name, mime, http, bytes) in [
+        ("photo.png", "image/png", "", dirty.as_slice()),
+        ("photo.jpg", "image/jpeg", "", oriented.as_slice()),
+        ("motion.png", "image/png", "", animation.as_slice()),
+        ("big.png", "image/png", "", over_16mp.as_slice()),
+        ("invalid.png", "image/png", "", malformed.as_slice()),
         ("document", "image/PNG;version=1", "", opaque),
         ("document.JFIF", "application/octet-stream", "", opaque),
         (
@@ -480,6 +530,7 @@ async fn image_claims_and_magic_always_require_validation() {
             b"\xff\xd8invalid JPEG".as_slice(),
         ),
     ] {
+        let vm = Vm::default();
         let mut raw = f.message();
         let file = descriptor(&f, "85", name, mime, bytes.len());
         raw["attachments"] = json!([file]);
@@ -488,12 +539,13 @@ async fn image_claims_and_magic_always_require_validation() {
         reply.headers = http.to_owned();
         steps.push(reply);
         steps.extend(snapshot(&raw));
+        let out = fetch(&f, &vm, Some("85"), steps).await;
+        assert_eq!(out, expected("85", bytes));
         assert_eq!(
-            fetch(&f, &vm, Some("85"), steps).await,
-            json!({"state":"refused","attachment_id":"85","reason":"unsupported"})
+            *vm.writes.lock().unwrap(),
+            [(out["vm_path"].as_str().unwrap().to_owned(), bytes.to_vec())]
         );
     }
-    assert!(vm.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

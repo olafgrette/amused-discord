@@ -769,9 +769,7 @@ fn a_late_file_receipt_recovers_an_unknown_send_and_replays_after_restart() {
             file: expected_file(name, mime, 0, 0),
         };
         assert!(start_room(&j, &r, FIRST, Some(&staged)));
-        drop(j);
-
-        let j = Journal::open(&dir.path().join("state")).unwrap();
+        let j = j.reopen_for_test(&dir.path().join("state"));
         let mut file = json!({"id":"60", "filename":name, "size":71, "content_type":reported,
             "width":320, "height":240});
         let echo = |j: &Journal, message: &str, file: &Value| {
@@ -798,9 +796,7 @@ fn a_late_file_receipt_recovers_an_unknown_send_and_replays_after_restart() {
             echo(&j, "52", &mismatch);
         }
         echo(&j, "51", &file);
-        drop(j);
-
-        let j = Journal::open(&dir.path().join("state")).unwrap();
+        let j = j.reopen_for_test(&dir.path().join("state"));
         let replay = j
             .reserve_context_send(&r, None, &CONTEXT, FIRST, "room", NOW)
             .unwrap()

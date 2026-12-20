@@ -1,7 +1,7 @@
 use super::{Discord, Failure, Route, cdn};
 use crate::config::valid_id;
-use crate::media::{MAX_SOURCE_BYTES, prepare};
-use crate::uploads::verified_component_uploads;
+use crate::media::MAX_SOURCE_BYTES;
+use crate::uploads::{MAX_ATTACHMENTS, verified_component_uploads};
 use crate::vm_source::{AttachmentUploadError, VmSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
 const BATCH_BYTES: usize = 20 * 1024 * 1024;
-const MAX_ATTACHMENTS: usize = 10;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -222,9 +221,8 @@ impl Fetch<'_> {
         if size.is_some_and(|n| n > *remaining) {
             return Err("batch_limit");
         }
-        let name = file.raw["filename"].as_str().ok_or("download_failed")?;
         let channel = &self.route.channel_id;
-        let deadline = Some(self.deadline);
+        let deadline = self.deadline;
         let body = match cdn::download(self.discord, channel, &file.raw, size, remaining, deadline)
             .await
         {
@@ -235,33 +233,22 @@ impl Fetch<'_> {
             }
             result => result,
         };
-        let bytes = match body {
-            Ok(body) => {
-                let source_bytes = body.bytes.len();
-                publishable_bytes(&file.raw, name, body)
-                    .await
-                    .map(|bytes| (bytes, source_bytes))
+        let staged = match body {
+            Ok(bytes) => {
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                let path = format!(
+                    "workspace/amused-discord/inbox/{channel}/{}/{id}/{hash}",
+                    self.message
+                );
+                Ok(Staged { bytes, hash, path })
             }
             Err(cdn::FetchError::InvalidSource) => return Err("download_failed"),
             Err(cdn::FetchError::TooLarge) => Err("too_large"),
             Err(cdn::FetchError::BatchLimit) => Err("batch_limit"),
             Err(_) => Err("download_failed"),
         };
-        let staged = bytes.and_then(|(bytes, source_bytes)| {
-            // A sanitized image can grow. Charge that growth as well as every byte downloaded.
-            *remaining = remaining
-                .checked_sub(bytes.len().saturating_sub(source_bytes))
-                .ok_or("batch_limit")?;
-            let hash = format!("{:x}", Sha256::digest(&bytes));
-            let path = format!(
-                "workspace/amused-discord/inbox/{channel}/{}/{id}/{hash}",
-                self.message
-            );
-            Ok(Staged { bytes, hash, path })
-        });
 
-        // Recheck admission before returning a file-level CDN or image outcome,
-        // including a refusal that describes the contents of a failed download.
+        // Recheck admission before uploading or reporting a CDN failure.
         let files = self.files(None).await?;
         self.rechecked(&files, file, id)?;
         staged
@@ -286,34 +273,11 @@ impl Fetch<'_> {
             &self.discord.cdn_origin,
             &self.route.channel_id,
             id,
-            original.raw["filename"].as_str(),
+            original.raw["filename"].as_str().ok_or("unavailable")?,
             current.raw["url"].as_str().ok_or("unavailable")?,
         )
         .ok_or("unavailable")?;
         Ok(current)
-    }
-}
-
-async fn publishable_bytes(file: &Value, name: &str, body: cdn::Body) -> Result<Vec<u8>> {
-    let still_extension = name.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["png", "jpg", "jpeg", "jfif", "jpe"]
-            .iter()
-            .any(|s| ext.eq_ignore_ascii_case(s))
-    });
-    if body.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || body.bytes.starts_with(b"\xff\xd8")
-        || body.claims_still_image
-        || still_extension
-        || file["content_type"]
-            .as_str()
-            .is_some_and(cdn::still_image_type)
-    {
-        prepare(body.bytes, false)
-            .await
-            .map(|image| image.bytes)
-            .map_err(|err| err.reason())
-    } else {
-        Ok(body.bytes)
     }
 }
 

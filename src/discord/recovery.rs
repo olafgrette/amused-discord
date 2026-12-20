@@ -112,7 +112,7 @@ impl Discord {
         body.as_object_mut()
             .expect("projected message")
             .remove("is_agent_trigger");
-        let mut body = crate::message::finish_projection(body, None).ok_or(Failure::Unavailable)?;
+        let mut body = crate::message::finish_projection(body).ok_or(Failure::Unavailable)?;
         let revision =
             author_revision_in_guild(&raw, body["reply_to"].as_str(), Some(&route.guild_id));
         if let Some(quoted) = body["reply_to"].as_str()

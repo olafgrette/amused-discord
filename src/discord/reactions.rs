@@ -80,7 +80,6 @@ impl Discord {
         }
         Ok(DeliveryView::Ready {
             body,
-            image: None,
             observation: None,
         })
     }

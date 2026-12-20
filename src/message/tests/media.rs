@@ -15,7 +15,7 @@ fn repeated_upload_has_one_inventory_row_and_joins_by_scoped_identity_or_unique_
     let out = view(&raw, &config()).unwrap();
     assert_eq!(
         out["attachments"],
-        json!([{"id":"8500","filename":"motion clip.gif","content_type":"image/gif"}])
+        json!([{"id":"8500","filename":"motion clip.gif","content_type":"image/gif","fetch_via":"discord.fetch_attachment"}])
     );
     assert_eq!(
         out["embeds"],
@@ -65,7 +65,9 @@ fn duplicate_outer_ids_are_unavailable_by_id_name_and_cdn_url() {
         );
         assert_eq!(
             out["attachments"],
-            json!([before,after,{"id":"8502","filename":"last.gif"}])
+            json!([{"id":"8555","filename":"first.txt","fetch_via":"discord.fetch_attachment"},
+                   {"id":"8501","filename":"shared.gif","fetch_via":"discord.fetch_attachment"},
+                   {"id":"8502","filename":"last.gif","fetch_via":"discord.fetch_attachment"}])
         );
     }
 }
@@ -220,7 +222,7 @@ fn gallery_file_and_thumbnail_share_component_only_upload() {
     assert_eq!(
         out["attachments"],
         json!([{"id":"8502","filename":"one.webp","width":2,"height":3,
-        "size":31,"content_type":"image/webp"}])
+        "size":31,"content_type":"image/webp","fetch_via":"discord.fetch_attachment"}])
     );
     let children = &out["components"][0]["components"];
     let uploaded = json!({"source":"upload","attachment_id":"8502","presentation":"animation","width":2,"height":3});

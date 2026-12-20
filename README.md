@@ -1,6 +1,6 @@
 # amused-discord
 
-AMuseD provider for Discord. It delivers live messages and images to a dedicated Muse side chat per configured channel or thread. Muse can answer with text or a file, react, and correct its own recorded posts.
+AMuseD provider for Discord. It delivers live messages and attachment descriptors to a dedicated Muse side chat per configured channel or thread. Muse can answer with text or a file, react, and correct its own recorded posts.
 
 | Command | Arguments | Result |
 | --- | --- | --- |
@@ -69,9 +69,9 @@ Channel events and history identify uploads used inside embeds, galleries and fi
 
 The provider replaces recognized private-network or credential-bearing links with `[private link]` in incoming text, including quotes and attachment descriptions. It refuses outgoing message text and captions containing those links with reason `filtered`. This also applies to links inside code spans, such as `http://localhost:8080/health`.
 
-An incoming create or edit carries up to one still image alongside its channel context. The source limit is 10 MiB and 16 megapixels. Muse receives up to 2 MiB inline, using a smaller preview when needed. Temporary broker or transfer failures get up to two image retries. If those retries fail or Muse gives a permanent refusal, the provider rechecks the message and delivers the caption and attachment descriptors with the image marked unavailable. A lost acknowledgement records an unknown outcome and suppresses redelivery. The provider cleans PNG and JPEG metadata before inline delivery to Muse. History and bot receipts retain descriptors. [Provider design](DESIGN.md)
+Every upload, including an image, arrives as an attachment descriptor with `id` and `fetch_via: "discord.fetch_attachment"`. The provider delivers one text envelope even for an image-only message. It downloads no files during delivery. On each eligible live create, Muse fetches and inspects every uploaded image before deciding whether to reply. [Provider design](DESIGN.md)
 
-For an on-demand fetch, use the channel, message and attachment IDs from the projected upload. Each call allows up to 10 MiB per file and 20 MiB across the batch. PNG and JPEG files pass through the image metadata cleaner. An explicit fetch copies GIF, WebP and other image formats into the VM byte for byte, including embedded metadata such as comments and GPS coordinates. Other uploads also retain their original bytes. A `fetched` result identifies the bytes stored under `workspace/amused-discord/inbox/<channel_id>/<message_id>/<attachment_id>/<sha256>`. A batch can contain both successes and failures. An `unknown` result means the VM upload could not be confirmed. Repeating the fetch for the same bytes uses the same destination.
+For an explicit fetch, pass the channel, message and attachment IDs. The provider rechecks access and copies the bytes Discord serves, up to 10 MiB per file and 20 MiB per call. **All file types retain embedded metadata, including comments and GPS coordinates.** Treat files as untrusted and keep private data out of replies. A `fetched` result identifies the bytes stored under `workspace/amused-discord/inbox/<channel_id>/<message_id>/<attachment_id>/<sha256>`. A batch can contain both successes and failures. An `unknown` result means the VM upload could not be confirmed. Repeating the fetch for the same bytes uses the same destination.
 
 For an outgoing attachment, save one file in the Muse VM under `workspace/amused-discord/outbox/<channel_id>/<key>/`. Choose the first available key in this order — the visible `reply_to`, the newest cited ID, or the canonical lowercase hyphenated send UUID. Pass its relative path in `source.vm_path`. Use `discord.read` with the channel and send UUID to recover the receipt and staged SHA-256.
 
@@ -83,7 +83,7 @@ For example, to send a video without a caption, call `discord.post` with these a
 
 **Outgoing files pass through unchanged.** The provider applies no file type or size policy and strips no metadata, even from still images. Discord decides what it accepts. A definite size refusal returns `{"state":"refused","reason":"too_large"}`. A recognized file or media type refusal returns `invalid_file`. The VM transfer and command deadline still apply. A VM transfer failure before dispatch does not mean Discord rejected the file.
 
-The provider uses fixed filenames such as `video.mp4`, `image.gif` and `attachment.txt`. Unknown formats use `attachment.bin`. Discord controls inline playback. Check the file and its metadata for the intended audience before staging. Caption filters do not inspect file contents. Avatar and incoming image processing stay separate.
+The provider uses fixed filenames such as `video.mp4`, `image.gif` and `attachment.txt`. Unknown formats use `attachment.bin`. Discord controls inline playback. Check the file and its metadata for the intended audience before staging. Caption filters do not inspect file contents. Only bot avatars pass through the image cleaner.
 
 For inline video, use a real MP4, WebM or MOV extension. For broad compatibility, prefer H.264 MP4 with `yuv420p`. Discord documents a [desktop playback limit](https://support.discord.com/hc/en-us/articles/42015072654231--Known-Issue-Small-Videos-Won-t-Play-in-the-Desktop-App) for videos with either dimension below 64 pixels. A native video can have an empty `embeds` array. Check the [attachment](https://docs.discord.com/developers/resources/message#attachment-object) for its type and dimensions, then test playback in the target client. The provider never transcodes the file.
 
@@ -93,11 +93,11 @@ For paginated list and read calls, `limit` bounds the entries inspected. A page 
 
 ## Run locally
 
-Build with Rust 1.88 or newer on Linux and the SQLite and OpenSSL development libraries. At startup the provider checks the image runtime using `/usr/bin/python3` (3.10+), Pillow (9.1+) with JPEG, zlib and LittleCMS2, `libturbojpeg.so.0` (2.1+), and `libpng16.so.16` with simplified reads. Use a Discord bot restricted to the intended guild channels. Enable the Message Content intent. Grant View Channel, Read Message History, Attach Files, and Send Messages (Send Messages in Threads for a thread) on each route. Grant Add Reactions where the bot needs it. A thread needs its own route.
+Build with Rust 1.88 or newer on Linux and the SQLite and OpenSSL development libraries. At startup the provider checks the avatar image runtime using `/usr/bin/python3` (3.10+), Pillow (9.1+) with JPEG, zlib and LittleCMS2, `libturbojpeg.so.0` (2.1+), and `libpng16.so.16` with simplified reads. Use a Discord bot restricted to the intended guild channels. Enable the Message Content intent. Grant View Channel, Read Message History, Attach Files, and Send Messages (Send Messages in Threads for a thread) on each route. Grant Add Reactions where the bot needs it. A thread needs its own route.
 
 Copy the [example configuration](config.example.toml) to `/etc/amused-discord/config.toml`. Set the actual guild, channel, owner and chat IDs and the bot token. Keep the file root-owned, mode 0640, readable by the service group. To read the token from a systemd credential, omit `bot_token` and supply the credential `discord-bot-token`. Restart after changing config.
 
-Use the AMuseD operator account with `vm.upload`, `vm.download`, `chat.image`, and `chat.send_text`. Grant that UID the `discord` namespace in `/etc/amused/providers.json`. Set `muse_skills_dir` to Muse’s custom skill directory relative to this gadget’s VM file root. Use a VM whose files and tools are appropriate for everyone who can post in the channel. Stop the previous watcher before enabling live delivery. Run one instance per bot.
+Use the AMuseD operator account with `vm.upload`, `vm.download`, and `chat.send_text`. Grant that UID the `discord` namespace in `/etc/amused/providers.json`. Set `muse_skills_dir` to Muse’s custom skill directory relative to this gadget’s VM file root. Use a VM whose files and tools are appropriate for everyone who can post in the channel. Stop the previous watcher before enabling live delivery. Run one instance per bot.
 
 **Give each instance sharing a VM a distinct skill name.** Reserve both skill directories under `muse_skills_dir`. On startup and reconnect the provider overwrites `SKILL.md` in each. The defaults are `amused-discord` and `amused-discord-public-agents`. For a second instance, set this top-level key before the first guild table.
 
@@ -140,4 +140,4 @@ cargo build --locked
 ../amused/.venv/bin/python tests/broker_acceptance.py
 ```
 
-The Python check runs the Rust service with loopback Discord and Muse peers and a private AMuseD broker. It exercises channel routing, replies, edits and deletion, inline pixels and previews, and image-only and captioned uploads. It checks the uploaded bytes against the journal digest, drops acknowledgements and verifies that the provider sends each reply once. Before rollout, verify visual marker recognition and a generated-image round trip on an authorized Discord test channel and Muse gadget. [Live acceptance cases](DESIGN.md#acceptance)
+The Python check runs the Rust service with loopback Discord and Muse peers and a private AMuseD broker. It exercises channel routing, replies, edits and deletion, attachment-only delivery, byte-exact fetches, and image-only and captioned uploads. It checks the uploaded bytes against the journal digest, drops acknowledgements and verifies that the provider sends each reply once. Before rollout, verify visual marker recognition and a generated-image round trip on an authorized Discord test channel and Muse gadget. [Live acceptance cases](DESIGN.md#acceptance)

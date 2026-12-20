@@ -875,7 +875,6 @@ async fn reaction_delivery_rechecks_owner_target_visibility_and_policy() {
     let item = journal.peek(route, now + 10).unwrap().unwrap();
     let DeliveryView::Ready {
         body,
-        image: None,
         observation: None,
     } = peer.discord.delivery_view(&journal, route, &item).await
     else {
@@ -945,7 +944,7 @@ async fn delivery_replaces_old_policy_even_for_metadata_and_bounds_large_message
     }
     let mut full = json!({"text":""});
     full["text"] = "a".repeat(60 * 1024 - ascii_json_len(&full)).into();
-    let result = peer.discord.finish_delivery(route, full, None).unwrap();
+    let result = peer.discord.finish_delivery(route, full).unwrap();
     assert!(ascii_json_len(&result) <= 60 * 1024);
     assert_eq!(result["privacy_memory"], "friends");
     assert_eq!(result["bot_exchange_limit"], 0);
@@ -962,7 +961,7 @@ async fn text_reply_reserves_room_for_a_later_parent_withdrawal() {
     });
     peer.discord.config.stamp_policy("81", &mut body);
     body["text"] = "a".repeat(60 * 1024 - ascii_json_len(&body)).into();
-    let mut result = peer.discord.finish_delivery(route, body, None).unwrap();
+    let mut result = peer.discord.finish_delivery(route, body).unwrap();
     result["reply_context"] = json!({"state":"unavailable"});
     assert!(
         ascii_json_len(&result) <= 60 * 1024,

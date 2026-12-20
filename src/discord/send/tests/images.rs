@@ -23,6 +23,12 @@ fn confirmed(text: &str) -> Value {
     raw
 }
 
+fn descriptors(raw: &Value) -> Value {
+    let mut files = raw["attachments"].clone();
+    files[0]["fetch_via"] = "discord.fetch_attachment".into();
+    files
+}
+
 type ReadGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 // Reading removes the file. A duplicate or rate-limit retry cannot obtain it again.
@@ -180,7 +186,7 @@ async fn one_download_across_racing_calls_and_multipart_retry() {
     assert_eq!(
         result,
         json!({"state":"posted","message_id":"110","channel_id":"81","reply_to":PARENT,
-        "text":"","attachments":raw["attachments"]})
+        "text":"","attachments":descriptors(&raw)})
     );
     assert_eq!(f.call(&image_args()).await, result);
     assert_eq!(vm.reads.load(Ordering::SeqCst), 1);
@@ -196,7 +202,7 @@ async fn one_download_across_racing_calls_and_multipart_retry() {
     let entries = page["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["send_id"], SEND);
-    assert_eq!(entries[0]["attachments"], raw["attachments"]);
+    assert_eq!(entries[0]["attachments"], descriptors(&raw));
     assert_eq!(
         entries[0]["attachment_sha256"],
         format!("{:x}", Sha256::digest(png()))
@@ -205,7 +211,7 @@ async fn one_download_across_racing_calls_and_multipart_retry() {
     let echo = f.journal.peek(f.route(), now_seconds()).unwrap().unwrap();
     assert_eq!(echo.body["event"], "posted");
     assert_eq!(echo.body["text"], "");
-    assert_eq!(echo.body["attachments"], raw["attachments"]);
+    assert_eq!(echo.body["attachments"], descriptors(&raw));
     assert!(f.journal.claim(f.route(), echo.id, now_seconds()).unwrap());
     f.journal
         .accept(echo.id, "accepted", now_seconds())
@@ -233,7 +239,7 @@ async fn jpeg_keeps_original_bytes_and_uses_fixed_mime_and_filename() {
         .send_image(Vm::with_file(jpeg.clone()), image_args(), BUDGET)
         .await
         .unwrap();
-    assert_eq!(result["attachments"], raw["attachments"]);
+    assert_eq!(result["attachments"], descriptors(&raw));
     assert_upload(
         &f.state.lock().unwrap().uploads[0],
         "",
@@ -533,7 +539,7 @@ async fn lost_upload_response_recovers_across_restart_without_the_vm_file() {
         )
         .unwrap();
     assert_eq!(receipt["text"], CONTENT);
-    assert_eq!(receipt["attachments"], raw["attachments"]);
+    assert_eq!(receipt["attachments"], descriptors(&raw));
     assert_eq!(f.call(&args).await, receipt);
     assert_eq!(
         f.journal.entries(f.route(), PARENT, 0, 10).unwrap()[0].1["attachment_sha256"],

@@ -149,6 +149,13 @@ mod tests {
                     "discord.scratchpad",
                     "discord.set_avatar",
                     "discord.fetch_attachment",
+                    "fetch and inspect every uploaded image",
+                    "ambient peer posts",
+                    "fetch the file to identify it",
+                    "before deciding whether to reply",
+                    "Fetch before reporting",
+                    "fetch_via",
+                    "Files arrive unchanged",
                     "workspace/amused-discord/outbox/",
                 ] {
                     assert!(text.contains(rule), "{slug} lacks {rule}");

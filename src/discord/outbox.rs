@@ -59,10 +59,10 @@ impl Source<'_> {
             })
             .await
             .map_err(source_failure)?;
-        crate::media::prepare(bytes, false)
+        crate::media::prepare(bytes)
             .await
             .map_err(|error| match error {
-                ImageError::DownloadFailed => Failure::Unavailable,
+                ImageError::WorkerFailed => Failure::Unavailable,
                 ImageError::Unsupported | ImageError::TooLarge => Failure::Invalid,
             })
     }

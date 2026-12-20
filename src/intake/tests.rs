@@ -771,7 +771,7 @@ async fn image_creates_edits_and_own_receipts_queue_safe_descriptors() {
     .await;
     let rows = f.drain(CHANNEL);
     assert_eq!(rows.len(), 4);
-    let descriptor = json!([{"id":"8500","content_type":"application/octet-stream","size":70}]);
+    let descriptor = json!([{"id":"8500","content_type":"application/octet-stream","size":70,"fetch_via":"discord.fetch_attachment"}]);
     assert_eq!(rows[0]["attachments"], descriptor);
     assert_eq!(rows[0]["event"], "create");
     assert_eq!(rows[0]["text"], "caption");
@@ -897,20 +897,8 @@ fn rest_and_gateway_use_the_same_guild_for_component_revisions() {
     );
 }
 
-#[test]
-fn inline_selection_skips_repeated_attachment_ids() {
-    let png = json!({"id":"8500","filename":"test.png","size":42});
-    let mut raw = json!({"attachments":[png, {"id":"8500","filename":"unrelated.txt"}]});
-    assert!(image_candidate(&raw).is_none());
-    raw["attachments"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"id":"8501","filename":"next.png","size":64}));
-    assert_eq!(image_candidate(&raw).unwrap().id, "8501");
-}
-
 #[tokio::test]
-async fn queued_image_identity_survives_descriptor_truncation() {
+async fn queued_upload_ids_survive_descriptor_truncation() {
     let fixture = Fixture::new().await;
     let mut raw = message("8205", OWNER, &"🎵".repeat(6000));
     raw["attachments"] = json!([
@@ -920,7 +908,10 @@ async fn queued_image_identity_survives_descriptor_truncation() {
     fixture.ingest(vec![event("MESSAGE_CREATE", raw)]).await;
     let rows = fixture.drain(CHANNEL);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["attachments"], json!([{"id":"85"}]));
+    assert_eq!(
+        rows[0]["attachments"],
+        json!([{"id":"84","fetch_via":"discord.fetch_attachment"},{"id":"85","fetch_via":"discord.fetch_attachment"}])
+    );
     assert!(crate::message::ascii_json_len(&rows[0]) <= 60 * 1024);
     assert!(rows[0].get("image").is_none());
     assert!(!rows[0].to_string().contains("signature"));

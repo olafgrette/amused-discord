@@ -2,7 +2,6 @@
 
 import ctypes as C
 import io
-import math
 import re
 import resource
 import struct
@@ -23,7 +22,7 @@ cap(resource.RLIMIT_CORE, 0)
 
 from PIL import Image, ImageCms, PngImagePlugin
 
-MAX_SOURCE, LIMIT, MAX_PIXELS = map(int, sys.argv[1:4])
+MAX_BYTES, MAX_PIXELS = map(int, sys.argv[1:3])
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 warnings.simplefilter("error")
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -31,7 +30,7 @@ JPEG = b"\xff\xd8"
 JFIF = b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00"
 ADOBE = b"Adobe\x00\x64\x00\x00\x00\x00"
 ICC = b"ICC_PROFILE\0"
-MAX_PROFILE = MAX_SOURCE
+MAX_PROFILE = MAX_BYTES
 
 
 class TooLarge(Exception):
@@ -174,8 +173,8 @@ def png(source):
             result.orientation = orientation(bytes(data))
             keep = False
         else:
-            # Reject animation, unknown critical chunks and HDR transfer
-            # functions the preview encoder cannot reproduce. Strip other metadata.
+            # Reject animation, unknown critical chunks and unsupported HDR
+            # metadata. Strip other metadata.
             require(kind[0] & 32 and kind not in (b"acTL", b"fcTL", b"fdAT", b"mDCV", b"cLLI"))
             keep = False
         if keep:
@@ -382,7 +381,7 @@ def display(parsed, image):
 
 
 class BoundedBuffer(io.BytesIO):
-    def __init__(self, limit=LIMIT):
+    def __init__(self, limit=MAX_BYTES):
         super().__init__()
         self.limit = limit
 
@@ -409,7 +408,7 @@ def rotated_indexed_png(parsed, image):
     rotated.info.clear()
     # Pillow may pad PLTE or shorten tRNS. Reserve their maximum framed size
     # while encoding indices, then restore the verified display chunks exactly.
-    scratch = BoundedBuffer(LIMIT + 768 + 256 + 2 * 12)
+    scratch = BoundedBuffer(MAX_BYTES + 768 + 256 + 2 * 12)
     rotated.save(scratch, "PNG", bits=parsed.clean[24])
     encoded = png(scratch.getvalue())
     # Pillow can pack the same indices at a smaller depth when PLTE is short.
@@ -424,58 +423,41 @@ def rotated_indexed_png(parsed, image):
 
 
 def prepare(source):
-    if len(source) > MAX_SOURCE:
+    if len(source) > MAX_BYTES:
         raise TooLarge
     parsed, image = parse(source)
-    transform = parsed.orientation != 1 or parsed.profile is not None
-    if not transform and len(parsed.clean) <= LIMIT:
-        return parsed, False
-    if image.mode == "P" and parsed.orientation != 1 and parsed.profile is None:
+    if parsed.orientation == 1 and parsed.profile is None:
+        if len(parsed.clean) > MAX_BYTES:
+            raise TooLarge
+        return parsed
+    if image.mode == "P" and parsed.profile is None:
         try:
             return rotated_indexed_png(parsed, image)
         except TooLarge:
             pass
     image = display(parsed, image)
-    # Preserve the decoded pixels of oriented/profiled pictures losslessly
-    # when possible. A large JPEG preview stays JPEG; alpha always stays PNG.
-    fmt = parsed.format
-    if transform:
+    # Prefer lossless output after rotation or color conversion. A full-size
+    # JPEG may only fit at reduced quality or chroma resolution.
+    try:
+        data = encode(image, "PNG", parsed.color)
+    except TooLarge:
+        if parsed.format != "JPEG":
+            raise
+    else:
+        return validated_output(data, image.size)
+    for quality, subsampling in ((90, 0), (85, 2), (70, 2), (50, 2)):
         try:
-            data = encode(image, "PNG", parsed.color)
+            data = encode(image, "JPEG", parsed.color, quality, subsampling)
         except TooLarge:
-            pass
-        else:
-            return validated_output(data, image.size)
-        # A rotated 4:2:0 JPEG can grow past either byte limit at full chroma
-        # resolution. Try bounded full-size encodings before reducing pixels.
-        if fmt == "JPEG":
-            for quality, subsampling in ((90, 0), (85, 2), (70, 2), (50, 2)):
-                try:
-                    data = encode(image, fmt, parsed.color, quality, subsampling)
-                except TooLarge:
-                    continue
-                return validated_output(data, image.size)
-    if LIMIT == MAX_SOURCE:
-        raise TooLarge
-    original = image.size
-    scale = min(0.9, math.sqrt(LIMIT / len(parsed.clean)) * 0.88)
-    while True:
-        size = tuple(max(1, round(axis * scale)) for axis in original)
-        resized = image.resize(size, Image.Resampling.LANCZOS)
-        try:
-            data = encode(resized, fmt, parsed.color)
-        except TooLarge:
-            if size == (1, 1):
-                raise
-            scale *= 0.7
-        else:
-            return validated_output(data, size)
+            continue
+        return validated_output(data, image.size)
+    raise TooLarge
 
 
 def validated_output(data, size):
     checked, _ = parse(data)
-    require(checked.size == size and checked.clean == data and len(data) <= LIMIT)
-    return checked, True
+    require(checked.size == size and checked.clean == data and len(data) <= MAX_BYTES)
+    return checked
 
 
 def self_test():
@@ -483,7 +465,7 @@ def self_test():
     image = Image.new("RGB", (2, 3), (10, 20, 30))
     for fmt in ("PNG", "JPEG"):
         data = encode(image, fmt, {})
-        require(prepare(data)[0].clean == data)
+        require(prepare(data).clean == data)
     bad_jpeg = data[:-2] + b"bad scan padding" + b"\xff\xd9"
     try:
         verify_jpeg(bad_jpeg, image.size)
@@ -496,19 +478,19 @@ def self_test():
     exif[274] = 6
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     image.save(out, "PNG", icc_profile=profile, exif=exif, transparency=(10, 20, 30))
-    checked, transformed = prepare(out.getvalue())
-    require(transformed and checked.size == (3, 2))
+    checked = prepare(out.getvalue())
+    require(checked.size == (3, 2))
     alpha = Image.open(io.BytesIO(checked.clean)).getchannel("A")
-    require(alpha.resize((1, 1), Image.Resampling.LANCZOS).getpixel((0, 0)) == 0)
+    require(alpha.getextrema() == (0, 0))
 
 
-if len(sys.argv) == 5 and sys.argv[4] == "check":
+if len(sys.argv) == 4 and sys.argv[3] == "check":
     self_test()
 else:
     try:
-        result, preview = prepare(sys.stdin.buffer.read(MAX_SOURCE + 1))
-        sys.stdout.buffer.write(struct.pack(">BBIII", 1 if result.format == "PNG" else 2,
-                                            preview, *result.size, len(result.clean)))
+        result = prepare(sys.stdin.buffer.read(MAX_BYTES + 1))
+        sys.stdout.buffer.write(struct.pack(">BIII", 1 if result.format == "PNG" else 2,
+                                            *result.size, len(result.clean)))
         sys.stdout.buffer.write(result.clean)
     except (TooLarge, MemoryError):
         sys.exit(3)

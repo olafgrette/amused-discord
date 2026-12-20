@@ -692,7 +692,7 @@ impl Discord {
             return Err(Failure::Filtered.response());
         }
         let body = crate::message::project_fields(raw, route, None, bot, &self.config)
-            .and_then(|body| crate::message::finish_projection(body, None))
+            .and_then(crate::message::finish_projection)
             .ok_or_else(|| Failure::Unavailable.response())?;
         let author = body["author_id"]
             .as_str()

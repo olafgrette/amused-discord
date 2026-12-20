@@ -1,6 +1,5 @@
 //! Project live Discord messages before handing them to the delivery journal.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -181,81 +180,6 @@ pub(crate) fn revision_at(
     format!("{:x}", digest.finalize())
 }
 
-enum ImageKind {
-    PngOrJpeg,
-    Other,
-}
-
-fn image_kind(a: &Value) -> Option<ImageKind> {
-    let mime = a["content_type"]
-        .as_str()
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let ext = a["filename"]
-        .as_str()
-        .and_then(|s| s.rsplit_once('.'))
-        .map(|(_, ext)| ext);
-    let has_ext = |extensions: &[&str]| {
-        ext.is_some_and(|ext| extensions.iter().any(|s| ext.eq_ignore_ascii_case(s)))
-    };
-    if mime.eq_ignore_ascii_case("image/png")
-        || mime.eq_ignore_ascii_case("image/jpeg")
-        || has_ext(&["png", "jpg", "jpeg", "jfif"])
-    {
-        return Some(ImageKind::PngOrJpeg);
-    }
-    (mime
-        .get(..6)
-        .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
-        || has_ext(&[
-            "gif", "webp", "avif", "bmp", "heic", "heif", "tif", "tiff", "svg", "ico", "apng",
-            "jxl",
-        ])
-        || (mime.is_empty() && a["width"].is_u64() && a["height"].is_u64()))
-    .then_some(ImageKind::Other)
-}
-
-pub(crate) struct ImageCandidate<'a> {
-    pub id: &'a str,
-    pub attachment: &'a Value,
-    pub size: Result<usize, &'static str>,
-}
-
-/// Select from the source before filtering optional strings or truncating descriptors.
-pub(crate) fn image_candidate(raw: &Value) -> Option<ImageCandidate<'_>> {
-    let attachments = items(&raw["attachments"]);
-    let mut counts = HashMap::new();
-    for id in attachments.iter().filter_map(|a| a["id"].as_str()) {
-        *counts.entry(id).or_insert(0_usize) += 1;
-    }
-    let mut first = None;
-    for attachment in attachments {
-        let Some(id) = id(&attachment["id"]).filter(|key| counts.get(key) == Some(&1)) else {
-            continue;
-        };
-        let size = match (image_kind(attachment), attachment["size"].as_u64()) {
-            (None, _) => continue,
-            (Some(ImageKind::Other), _) => Err("unsupported"),
-            (_, None | Some(0)) => Err("download_failed"),
-            (_, Some(n)) if n > crate::media::MAX_SOURCE_BYTES as u64 => Err("too_large"),
-            (_, Some(n)) => Ok(n as usize),
-        };
-        let candidate = ImageCandidate {
-            id,
-            attachment,
-            size,
-        };
-        if size.is_ok() {
-            return Some(candidate);
-        }
-        first.get_or_insert(candidate);
-    }
-    first
-}
-
 fn possible_edit(patch: &Value) -> bool {
     [
         "content",
@@ -434,15 +358,8 @@ impl Intake<'_> {
 
     fn message(&self, raw: &Value, message_id: &str, update: bool) -> Result<()> {
         let author = id(&raw["author"]["id"]);
-        let projection =
-            project_fields(raw, self.route, None, self.bot_id, self.config).and_then(|body| {
-                let candidate = if author == Some(self.bot_id) {
-                    None
-                } else {
-                    image_candidate(raw)
-                };
-                finish_projection(body, candidate.map(|c| c.id))
-            });
+        let projection = project_fields(raw, self.route, None, self.bot_id, self.config)
+            .and_then(finish_projection);
         let Some(mut body) = projection else {
             let state = if raw["content"]
                 .as_str()

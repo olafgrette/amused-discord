@@ -352,7 +352,7 @@ async fn serve(socket: &Path, bridge: &Bridge) -> Result<()> {
     if !client.hello().namespaces.contains("discord") {
         bail!("AMuseD denied the discord namespace");
     }
-    for op in ["vm.upload", "chat.send_text", "chat.image", "vm.download"] {
+    for op in ["vm.upload", "chat.send_text", "vm.download"] {
         if !client.granted_operations().contains(op) {
             bail!("AMuseD denied {op}");
         }
@@ -426,71 +426,6 @@ fn attach_notes(body: &mut Value, notes: Vec<Note>) {
     if !entries.is_empty() {
         body["scratchpad"] = Value::Array(entries);
     }
-}
-
-fn image_delivery_failure(error: TransferError) -> Delivery {
-    let refused = match error {
-        TransferError::OutcomeUnknown(_) | TransferError::ImageMessage { .. } => {
-            return Delivery::Unknown;
-        }
-        TransferError::Rejected(rpc) => matches!(
-            rpc.data.as_ref().and_then(|data| data["kind"].as_str()),
-            Some("invalid" | "invalid_target" | "denied")
-        ),
-        // The pinned broker includes the HTTP status in a confirmed refusal.
-        // Unclassified failures retain a bounded opportunity to deliver pixels.
-        TransferError::Failed(reason) => reason
-            .strip_prefix("Muse refused the request: HTTP ")
-            .and_then(|code| code.parse::<u16>().ok())
-            .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 425 | 429)),
-        TransferError::NotDispatched(_)
-        | TransferError::Interrupted(_)
-        | TransferError::Cancelled(_)
-        | TransferError::Local(_) => false,
-    };
-    if refused {
-        Delivery::RetryAsText
-    } else {
-        Delivery::RetryImage
-    }
-}
-
-async fn send_envelope(
-    client: &Client,
-    session: &str,
-    text: &str,
-    image: Option<crate::media::PreparedImage>,
-) -> Result<String, Delivery> {
-    let Some(image) = image else {
-        return client
-            .send_chat_text(session, text)
-            .await
-            .map(|ack| ack.message_id)
-            .map_err(|error| match error {
-                ChatSendError::OutcomeUnknown(_) => Delivery::Unknown,
-                ChatSendError::Refused(_)
-                | ChatSendError::NotSent(_)
-                | ChatSendError::SubscriptionEnded(_) => Delivery::Retry,
-            });
-    };
-    let size = image.bytes.len();
-    if size == 0 || size > crate::media::MAX_INLINE_BYTES {
-        return Err(Delivery::RetryAsText);
-    }
-    let params = TransferOpenParams::chat_image(session, text, image.mime, Some(size as u64));
-    let receipt = client
-        .upload_from(params, &mut image.bytes.as_slice(), Duration::from_secs(30))
-        .await
-        .map_err(image_delivery_failure)?;
-    let ack = receipt.result;
-    if receipt.bytes != size as u64 || ack["session_id"] != session || ack["is_thread"] != true {
-        return Err(Delivery::Unknown);
-    }
-    ack["message_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .ok_or(Delivery::Unknown)
 }
 
 const COMMAND_NAMES: [&str; 10] = [
@@ -624,7 +559,7 @@ impl Bridge {
             } else {
                 DeliveryView::Wait
             };
-            let (mut body, image) = match view {
+            let mut body = match view {
                 DeliveryView::Wait => {
                     if backoff == Duration::from_secs(1) {
                         eprintln!(
@@ -660,7 +595,6 @@ impl Bridge {
                 DeliveryView::Ready {
                     mut body,
                     observation,
-                    image,
                 } => {
                     if let Some(source) = observation
                         && !item.matches_revision(&source.revision)
@@ -681,7 +615,7 @@ impl Bridge {
                         reconciled_head = Some(item.id);
                         continue;
                     }
-                    (body, image)
+                    body
                 }
             };
             reconciled_head = None;
@@ -720,27 +654,29 @@ impl Bridge {
                 }
             }
             let text = format!("{header}\n{body}");
-            match send_envelope(client, &session, &text, image).await {
-                Ok(message_id) => {
-                    claim.accept(&message_id)?;
+            match client.send_chat_text(&session, &text).await {
+                Ok(ack) => {
+                    claim.accept(&ack.message_id)?;
                     eprintln!(
                         "Delivered channel {} envelope {}",
                         route.channel_id, item.id
                     );
                 }
-                Err(Delivery::Unknown) => {
+                Err(ChatSendError::OutcomeUnknown(_)) => {
                     claim.settle(Delivery::Unknown)?;
                     eprintln!(
                         "Unknown delivery for channel {} envelope {}",
                         route.channel_id, item.id
                     );
                 }
-                Err(outcome) => {
-                    claim.settle(outcome)?;
+                Err(
+                    ChatSendError::Refused(_)
+                    | ChatSendError::NotSent(_)
+                    | ChatSendError::SubscriptionEnded(_),
+                ) => {
+                    claim.settle(Delivery::Retry)?;
                     drop(permit);
-                    if outcome == Delivery::Retry {
-                        sleep(Duration::from_secs(1)).await;
-                    }
+                    sleep(Duration::from_secs(1)).await;
                 }
             }
         }

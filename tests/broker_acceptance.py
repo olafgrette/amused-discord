@@ -9,7 +9,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from random import Random
 import signal
 import shutil
 import sqlite3
@@ -42,16 +41,14 @@ SESSIONS = {
 }
 
 
-def test_png(width=2, height=1, pixels=b"\xff\x00\x00\x00\xff\x00", *, comment=b""):
+def test_png(*, pixels=b"\xff\x00\x00\x00\xff\x00", comment=b""):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    stride = width * 3
-    rows = b"".join(b"\x00" + pixels[pos:pos + stride] for pos in range(0, len(pixels), stride))
+    header = struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)
     metadata = chunk(b"tEXt", b"Comment\x00" + comment) if comment else b""
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + metadata
-            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(b"\x00" + pixels)) + chunk(b"IEND", b""))
 
 
 def test_binary():
@@ -355,6 +352,16 @@ class VmUploadStream:
 
 
 class ProviderTest(unittest.IsolatedAsyncioTestCase):
+    def assert_attachments(self, row, files):
+        self.assertNotIn("image", row)
+        self.assertNotIn("hm=fixture", json.dumps(row))
+        expected = []
+        for file in files:
+            descriptor = dict(file, fetch_via="discord.fetch_attachment")
+            descriptor.pop("url", None)
+            expected.append(descriptor)
+        self.assertEqual(row["attachments"], expected)
+
     def assert_policy(self, body, privacy_memory, bot_exchange_limit):
         self.assertEqual(body["privacy_memory"], privacy_memory)
         self.assertIs(type(body["bot_exchange_limit"]), int)
@@ -487,22 +494,21 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         vm_root = root / "vm"
         lost_vm_receipts = set()
         inbox_opens = []
-        received_images = []
-        rejected_images = []
-        image_admissions = 0
-        admit = Transfers._admit
+        image_attempts = []
+        start_transfer = api.start_transfer
 
-        def busy_on_first_image(manager, record):
-            nonlocal image_admissions
-            if (record.params["op"] == "vm.upload"
-                    and record.params["vm_path"].startswith("workspace/amused-discord/inbox/")):
-                inbox_opens.append((record.params["vm_path"], record.params.get("expected_bytes")))
-            if record.params["op"] == "chat.image":
-                image_admissions += 1
-                if image_admissions == 1:
-                    with patch("amused.transfers.MAX_STAGED_TOTAL", 0):
-                        return admit(manager, record)
-            return admit(manager, record)
+        def record_transfer(connection, rid, params):
+            # Observe attempts before the broker checks the operation grant.
+            if params["op"] == "chat.image":
+                image_attempts.append(rid)
+            if params["op"] == "vm.upload" and params["vm_path"] not in release_uploads:
+                inbox_opens.append((params["vm_path"], params.get("expected_bytes")))
+            return start_transfer(connection, rid, params)
+
+        def assert_no_fetch(outbox_reads):
+            self.assertEqual([path for _, path in peer.requests if path.startswith("/attachments/")], [])
+            self.assertEqual(inbox_opens, [])
+            self.assertEqual(vm_reads, outbox_reads)
 
         def withdraw_catalog():
             nonlocal acknowledged
@@ -569,21 +575,13 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 content_type = next(h.value for h in headers if h.key == "Content-Type")
                 return VmUploadStream(content_type, store_vm_file)
 
-            async def send_image(self, data, mime, session_id, *, message, **kwargs):
-                envelope = parse_envelope(message, session_id)
-                if envelope.get("text") == "caption with refused image":
-                    rejected_images.append(envelope["message_id"])
-                    return {"ok": False, "status": 415}
-                received_images.append((bytes(data), mime, session_id))
-                return await self.send_chat(message, session_id)
-
             async def send_chat(self, text, session_id, **kwargs):
                 msg = parse_envelope(text, session_id)
                 await chats.put(msg)
                 if msg.get("text") == "interrupted send":
                     await held_ack.wait()
                 # Muse receives the message but returns an invalid acknowledgement.
-                lost = msg.get("text") in ("lost receipt", "lost image receipt")
+                lost = msg.get("text") in ("lost receipt", "lost attachment receipt")
                 response = {} if lost else {
                     "session_id": session_id, "is_thread": True,
                     "message_id": "m-" + (str(time.monotonic_ns()) if msg["event"] == "reactions" else msg["message_id"]),
@@ -607,6 +605,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(b"private-fixture", stderr)
                 self.assertNotIn(b"hm=fixture", stderr)
                 self.assertNotIn(b"alpha,37", stderr)
+                self.assertEqual(image_attempts, [])
                 self.assertLessEqual(subscription_attempts, subscriptions.keys())
 
         @asynccontextmanager
@@ -689,6 +688,14 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     "author": {"id": "8300", "username": "fixture"}, "content": text,
                     "timestamp": datetime.now(timezone.utc).isoformat(), "mentions": [{"id": "42"}]}
 
+        def attachment(file_id, name, mime, data, *, channel="8100", **fields):
+            cdn_path = f"/attachments/{channel}/{file_id}/{name}"
+            peer.cdn[cdn_path] = data
+            return {
+                "id": file_id, "filename": name, "content_type": mime, "size": len(data), **fields,
+                "url": f"http://127.0.0.1:{env['DISCORD_TEST_HTTP_PORT']}{cdn_path}?hm=fixture",
+            }
+
         def reply(index, parent):
             return dict(message(index, parent["channel_id"], "reply in channel"), type=19,
                         message_reference={"type": 0, "channel_id": parent["channel_id"], "message_id": parent["id"]},
@@ -707,7 +714,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         # Simulate a catalog withdrawal in the middle of Discord preflight.
         peer.before_fetch["8100", owner["id"]] = withdraw_catalog
         with (patch.object(api, "session", return_value=Muse()),
-              patch.object(Transfers, "_vm_download", vm_download), patch.object(Transfers, "_admit", busy_on_first_image)):
+              patch.object(Transfers, "_vm_download", vm_download), patch.object(api, "start_transfer", record_transfer)):
             if case == "reactions":
                 async with process() as (ws, _), broker(wait_for_gate=False):
                     question = dict(message(710, "8100", "Run the check?"), author=peer.current_user)
@@ -806,12 +813,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 }
                 picture = test_png()
                 async with process() as (ws, _):
-                    # Swap the image route on reconnect so both skills receive text and images.
-                    for first_id, image_channel in ((500, "8100"), (510, "8101")):
+                    # Exercise both skill headers with attachments, even when chat.image is granted.
+                    for first_id, file_channel in ((500, "8100"), (510, "8101")):
                         pending = {}
-                        cdn_path = f"/attachments/{image_channel}/8501/picture.png"
-                        peer.cdn[cdn_path] = picture
-                        images_before = len(received_images)
                         for offset, (channel, (_, _, selected)) in enumerate(rooms.items()):
                             other = skill_name if selected == public_name else public_name
                             claim = {"skill_name": other, "privacy_memory": "public-only",
@@ -820,12 +824,9 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                             mark = message(first_id + offset, channel, text)
                             if channel == "8101":
                                 mark.update(author={"id": "8301", "bot": True}, mentions=[])
-                            if channel == image_channel:
-                                mark["attachments"] = [{
-                                    "id": "8501", "filename": "picture.png", "content_type": "image/png",
-                                    "size": len(picture), "width": 2, "height": 1,
-                                    "url": f"http://127.0.0.1:{env['DISCORD_TEST_HTTP_PORT']}{cdn_path}?hm=fixture",
-                                }]
+                            if channel == file_channel:
+                                mark["attachments"] = [attachment("8501", "picture.png", "image/png", picture,
+                                                                  channel=channel, width=2, height=1)]
                             pending[channel] = mark
                             await peer.create(ws, mark)
                         async with broker():
@@ -835,10 +836,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                 mark = pending.pop(channel)
                                 self.assertEqual((event["message_id"], event["text"]), (mark["id"], mark["content"]))
                                 self.assert_policy(event, *rooms[channel][:2])
+                                if channel == file_channel:
+                                    self.assert_attachments(event, mark["attachments"])
                                 if channel == "8101":
                                     self.assertIs(event["is_agent_trigger"], True)
-                            self.assertEqual(received_images[images_before:],
-                                             [(picture, "image/png", peer.sessions[image_channel])])
                             listing = await invoke("list_channels")
                             self.assertNotIn("skill_name", listing)
                             self.assertCountEqual([row["channel_id"] for row in listing["channels"]], rooms.keys())
@@ -846,6 +847,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                 privacy, limit, selected = rooms[row["channel_id"]]
                                 self.assert_policy(row, privacy, limit)
                                 self.assertEqual(row["skill_name"], selected)
+                            assert_no_fetch([])
                 return
             if case == "activity":
                 async with process() as (ws, _):
@@ -888,18 +890,19 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 await self.exercise_limits(process, broker, peer, chats, message, invoke, root)
                 return
             async with process() as (ws, proc):
-                for missing_grant in ("vm.download", "chat.image"):
-                    with patch.object(api, "operations", api.operations - {missing_grant}):
-                        async with serve_local(root / "control.sock", status, api=api, operator_uid=os.getuid(),
-                                               provider_grants={os.getuid(): {"discord"}}):
-                            while True:
-                                line = await proc.stderr.readline()
-                                self.assertTrue(line, "provider exited during grant check")
-                                self.assertNotIn(b"offline.fixture", line)
-                                if f"AMuseD denied {missing_grant}".encode() in line:
-                                    break
-                            self.assertFalse(host.providers.commands())
-                            self.assertTrue(uploads.empty() and chats.empty())
+                with patch.object(api, "operations", api.operations - {"vm.download"}):
+                    async with serve_local(root / "control.sock", status, api=api, operator_uid=os.getuid(),
+                                           provider_grants={os.getuid(): {"discord"}}):
+                        while True:
+                            line = await proc.stderr.readline()
+                            self.assertTrue(line, "provider exited during grant check")
+                            self.assertNotIn(b"offline.fixture", line)
+                            if b"AMuseD denied vm.download" in line:
+                                break
+                        self.assertFalse(host.providers.commands())
+                        self.assertTrue(uploads.empty() and chats.empty())
+                # Run delivery, reconnects, explicit fetch and send recovery without chat.image.
+                api.operations -= {"chat.image"}
                 peer.revoked.add("8101")
                 for item in (paused, message(10, "9999", "foreign"), message(11, "8100", "private-fixture"), owner):
                     await peer.create(ws, item)
@@ -1061,14 +1064,16 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                    "id": "620", "content_type": "image/png", "filename": "art.png", "size": 123,
                                }])
                     await peer.create(ws, art)
-                    self.assertEqual((await chats.get())["event"], "posted")
+                    event = await chats.get()
+                    self.assertEqual(event["event"], "posted")
+                    self.assert_attachments(event, art["attachments"])
                     changed = await invoke("edit", channel_id="8100", message_id=art["id"], text="new caption")
                     self.assertEqual(changed["state"], "edited")
                     updated = peer.messages["8100", art["id"]]
                     await peer.dispatch(ws, "MESSAGE_UPDATE", dict(updated, mention_roles=[], mention_everyone=False, pinned=False))
                     caption = await chats.get()
-                    self.assertEqual((caption["event"], caption["text"], caption["attachments"][0]["id"]),
-                                     ("update", "new caption", "620"))
+                    self.assertEqual((caption["event"], caption["text"]), ("update", "new caption"))
+                    self.assert_attachments(caption, art["attachments"])
                     end = message(200, "8100", "last marker")
                     await peer.create(ws, end)
                     self.assertEqual((await chats.get())["message_id"], end["id"])
@@ -1095,25 +1100,24 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(peer.posts), 3)
                     self.assertTrue(chats.empty())
 
-                    picture = test_png()
-                    source_picture = test_png(comment=b"inline fixture note")
-                    cdn_path = "/attachments/8100/8501/picture.png"
-                    peer.cdn[cdn_path] = source_picture
-                    source = {"id": "8501", "filename": "picture.png", "content_type": "image/png",
-                              "size": len(source_picture), "width": 2, "height": 1,
-                              "url": f"http://127.0.0.1:{env['DISCORD_TEST_HTTP_PORT']}{cdn_path}?hm=fixture"}
+                    source_picture = test_png(comment=b"private-fixture PNG metadata")
+                    source = attachment("8501", "picture.png", "image/png", source_picture, width=2, height=1)
+                    outbox_reads = []
                     for index, caption in [(230, ""), (240, "return the picture")]:
                         trigger = dict(message(index, "8100", caption), attachments=[source])
+                        if not caption:
+                            trigger.update(author={"id": "8301", "username": "participant"}, mentions=[])
                         await peer.create(ws, trigger)
                         incoming = await chats.get()
                         self.assertEqual((incoming["event"], incoming["message_id"], incoming["text"]),
                                          ("create", trigger["id"], caption))
-                        self.assertEqual(incoming["image"], {"attachment_id": "8501", "state": "inline",
-                                         "content_type": "image/png", "width": 2, "height": 1})
-                        self.assertEqual(received_images[-1], (picture, "image/png", SESSIONS["8100"]))
-                        if index == 230:
-                            self.assertEqual(image_admissions, 2)
-                            self.assertEqual(len(received_images), 1)
+                        self.assertIs(incoming["is_direct_address"], bool(caption))
+                        self.assert_attachments(incoming, [source])
+                        history = await invoke("read", channel_id="8100", limit=1)
+                        row, = history["messages"]
+                        self.assertEqual((row["message_id"], row["text"]), (trigger["id"], caption))
+                        self.assert_attachments(row, [source])
+                        assert_no_fetch(outbox_reads)
                         path = f"workspace/amused-discord/outbox/8100/{trigger['id']}/result.png"
                         vm_files[path] = source_picture
                         args = dict(channel_id="8100", reply_to=trigger["id"], send_id=str(UUID(int=index)),
@@ -1122,6 +1126,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                             args["text"] = "two colored pixels"
                         peer.lose_post_response = bool(caption)
                         result = await invoke("send", **args)
+                        outbox_reads.append(path)
                         self.assertEqual(result["state"], "unknown" if caption else "posted", result)
                         self.assertEqual(peer.uploads[-1], ("image.png", "image/png", source_picture))
                         del vm_files[path]
@@ -1129,44 +1134,27 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                         echo = await chats.get()
                         self.assertEqual((echo["event"], echo["reply_to"], echo["text"]),
                                          ("posted", trigger["id"], args.get("text", "")))
-                        self.assertEqual(echo["attachments"][0]["id"], "8602")
-                        self.assertNotIn("image", echo)
+                        self.assert_attachments(echo, peer.posts[-1]["attachments"])
                         replay = await invoke("send", **args)
                         self.assertEqual((replay["state"], replay["message_id"]), ("posted", echo["message_id"]))
                         recovery = await invoke("read", channel_id="8100", reply_to=trigger["id"])
-                        self.assertTrue(any(e.get("attachment_sha256") == sha256(source_picture).hexdigest()
+                        self.assert_attachments(recovery["trigger"], [source])
+                        self.assertTrue(any(e.get("send_id") == args["send_id"]
+                                            and e.get("attachment_sha256") == sha256(source_picture).hexdigest()
                                             for e in recovery["entries"]), recovery)
                         self.assertEqual(vm_reads.count(path), 1)
                     self.assertEqual(len(peer.uploads), 2)
-                    lost_image = dict(message(260, "8100", "lost image receipt"), attachments=[source])
-                    await peer.create(ws, lost_image)
-                    self.assertEqual((await chats.get())["message_id"], lost_image["id"])
-                    await peer.create(ws, lost_image)
-                    fence = message(270, "8100", "after lost image acknowledgement")
+                    # A missing text acknowledgement cannot cause a second delivery on Gateway replay.
+                    unconfirmed = dict(message(260, "8100", "lost attachment receipt"), attachments=[source])
+                    await peer.create(ws, unconfirmed)
+                    event = await chats.get()
+                    self.assertEqual((event["message_id"], event["text"]), (unconfirmed["id"], unconfirmed["content"]))
+                    self.assert_attachments(event, [source])
+                    await peer.create(ws, unconfirmed)
+                    fence = message(270, "8100", "after lost text acknowledgement")
                     await peer.create(ws, fence)
                     self.assertEqual((await chats.get())["message_id"], fence["id"])
-                    self.assertEqual(len(received_images), 3)
-                    large = test_png(900, 900, Random(73).randbytes(900 * 900 * 3))
-                    self.assertGreater(len(large), 2 << 20)
-                    peer.cdn[cdn_path] = large
-                    preview = dict(message(275, "8100", "inspect the preview"),
-                                   attachments=[dict(source, size=len(large), width=900, height=900)])
-                    await peer.create(ws, preview)
-                    projected = await chats.get()
-                    self.assertEqual((projected["image"]["state"], projected["attachments"][0]["width"]),
-                                     ("preview", 900))
-                    self.assertEqual(projected["image"]["width"], projected["image"]["height"])
-                    self.assertLess(len(received_images[-1][0]), len(large))
-                    self.assertLessEqual(len(received_images[-1][0]), 2 << 20)
-                    self.assertEqual(len(received_images), 4)
-                    peer.cdn[cdn_path] = source_picture
-                    refused = dict(message(278, "8100", "caption with refused image"), attachments=[source])
-                    await peer.create(ws, refused)
-                    fallback = await chats.get()
-                    self.assertEqual((fallback["message_id"], fallback["text"]), (refused["id"], refused["content"]))
-                    self.assertEqual((fallback["image"]["state"], fallback["attachments"][0]["id"]),
-                                     ("unavailable", source["id"]))
-                    self.assertEqual(rejected_images, [refused["id"]])
+                    assert_no_fetch(outbox_reads)
                     peer.no_attach.add("8101")
                     delayed = message(280, "8101", "awaiting Attach Files")
                     await peer.create(ws, delayed)
@@ -1187,6 +1175,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                 source={"vm_path": path})
                     first_request = len(peer.requests)
                     oversized = await invoke("send", **args)
+                    outbox_reads.append(path)
                     self.assertEqual(oversized, {"state": "refused", "reason": "too_large"})
                     filename, mime, data = peer.uploads[-1]
                     self.assertEqual((filename, mime, len(data)), ("image.png", "image/png", len(oversized_file)))
@@ -1213,68 +1202,71 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                         "ACoAAAAIAAGIJQAEAAAAAQAAABoAAAAAAAQAAQACAAAAAk4AAAAAAgAFAAAAAwAAAFAAAwACAAAAAkUAAAAABAAFAAAA"
                         "AwAAAGgAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAAB"
                     )
+                    # A one-pixel JPEG with an EXIF ImageDescription. Fetch must preserve metadata.
+                    jpeg = b64decode(
+                        "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAyRXhpZgAATU0AKgAAAAgAAQEOAAIAAAAQAAAAGgAAAABwcml2YXRlLWZp"
+                        "eHR1cmUA/9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8n"
+                        "OT04MjwuMzQy/8AACwgAAQABAQERAP/EABQAAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA"
+                        "/9oACAEBAAA/AF//2Q=="
+                    )
                     files = [
                         ("8502", "counts.csv", "text/csv", csv_data),
                         ("8503", "sample.bin", "application/octet-stream", bin_data),
                         ("8504", "report.pdf", "application/pdf", pdf_data),
                         ("8507", "comment.gif", "image/gif", gif),
                         ("8508", "location.webp", "image/webp", webp),
-                        ("8505", "picture.png", "image/png", picture),
+                        ("8505", "picture.png", "image/png", source_picture),
                         ("8506", "picture.png", "image/png", second_png),
+                        ("8509", "photo.jpg", "image/jpeg", jpeg),
                     ]
-
-                    def attachment(file_id, name, mime, data):
-                        cdn_path = f"/attachments/8100/{file_id}/{name}"
-                        peer.cdn[cdn_path] = data
-                        return {
-                            "id": file_id, "filename": name, "content_type": mime, "size": len(data),
-                            "url": f"http://127.0.0.1:{env['DISCORD_TEST_HTTP_PORT']}{cdn_path}?hm=fixture",
-                        }
-
                     document["attachments"] = [attachment(*f) for f in files]
-                    images_before = len(received_images)
                     originals = [attachment("8517", "a.gif", "image/gif", gif),
                                  attachment("8518", "b.webp", "image/webp", webp)]
                     await peer.create(ws, dict(message(299, "8100", "original images"), attachments=originals))
-                    passive = await chats.get()
-                    self.assertEqual([a["id"] for a in passive["attachments"]], ["8517", "8518"])
-                    self.assertEqual(passive["image"]["state"], "unavailable")
-                    self.assertEqual(len(received_images), images_before)
-                    self.assertEqual(inbox_opens, [])
+                    self.assert_attachments(await chats.get(), originals)
                     await peer.create(ws, document)
                     descriptor = await chats.get()
-                    self.assertEqual([a["id"] for a in descriptor["attachments"]], [f[0] for f in files])
-                    self.assertEqual(descriptor["image"]["attachment_id"], "8505")
-                    self.assertEqual(received_images[images_before:], [(picture, "image/png", SESSIONS["8100"])])
-                    self.assertNotIn("hm=fixture", json.dumps(descriptor))
+                    self.assertEqual((descriptor["message_id"], descriptor["text"]),
+                                     (document["id"], document["content"]))
+                    self.assert_attachments(descriptor, document["attachments"])
+                    history = await invoke("read", channel_id="8100", limit=2)
+                    first, mixed = history["messages"]
+                    self.assert_attachments(first, originals)
+                    self.assert_attachments(mixed, document["attachments"])
+                    assert_no_fetch(outbox_reads)
+
                     receipts = {}
                     expected_opens = []
-                    for file_id, _, _, data in files:
+                    expected_downloads = []
+                    for file_id, name, _, data in files:
                         digest = sha256(data).hexdigest()
                         path = f"{inbox}/{file_id}/{digest}"
                         receipts[file_id] = {"state": "fetched", "attachment_id": file_id, "vm_path": path,
                                              "bytes": len(data), "sha256": digest}
-                        if file_id in ("8502", "8504", "8506", "8507", "8508"):
+                        if file_id != "8503":
                             result = await invoke("fetch_attachment", attachment_id=file_id, **args)
                             self.assertEqual(result, receipts[file_id])
                             self.assertEqual((vm_root / path).read_bytes(), data)
                             expected_opens.append((path, len(data)))
+                            expected_downloads.append(("GET", f"/attachments/8100/{file_id}/{name}"))
 
                     # The VM commits the second file then loses its acknowledgement.
-                    # Only the confirmed file may expose a path in the batch response.
+                    # Only confirmed files may expose paths in the batch response.
                     bin_path = receipts["8503"]["vm_path"]
                     lost_vm_receipts.add(bin_path)
                     batch = await invoke("fetch_attachment", **args)
                     self.assertEqual(batch["state"], "complete", batch)
                     self.assertEqual(len(batch["results"]), len(files))
-                    for (file_id, _, _, data), result in zip(files, batch["results"]):
+                    for (file_id, name, _, data), result in zip(files, batch["results"]):
                         receipt = receipts[file_id]
                         expected = {"state": "unknown", "attachment_id": file_id} if file_id == "8503" else receipt
                         self.assertEqual(result, expected)
                         self.assertEqual((vm_root / receipt["vm_path"]).read_bytes(), data)
                         expected_opens.append((receipt["vm_path"], len(data)))
+                        expected_downloads.append(("GET", f"/attachments/8100/{file_id}/{name}"))
                     self.assertEqual(inbox_opens, expected_opens)
-                    self.assertEqual(len(received_images), images_before + 1)
+                    self.assertEqual([r for r in peer.requests if r[1].startswith("/attachments/")], expected_downloads)
+                    self.assertEqual(vm_reads, outbox_reads)
 
                     # Corrupt only the receipt after the real upload completes.
                     upload = Transfers._vm_upload
@@ -1557,13 +1549,17 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         file_path = urlsplit(file["url"]).path
         await peer.create(ws, msg)
         event = await chats.get()
-        self.assertEqual([row["id"] for row in event["attachments"]], ["8520"])
+        motion = {"id":"8520", "filename":"motion.gif", "content_type":"image/gif", "width":2, "height":1}
+        self.assert_attachments(event, [motion])
         refs = list(descriptors(event["components"]))
         self.assertEqual([(r["source"], r["presentation"], r["attachment_id"]) for r in refs],
                          [("upload", "animation", "8520"), ("upload", "animation", "8520"),
                           ("upload", "file", "8520")])
         self.assertEqual(event["components"][0]["items"][0]["description"], "See [private link]")
-        self.assertNotIn("hm=fixture", json.dumps(event))
+        history = await invoke("read", channel_id="8100", limit=1)
+        row, = history["messages"]
+        self.assert_attachments(row, [motion])
+        self.assertEqual(row["components"], event["components"])
         self.assertNotIn(("GET", file_path), peer.requests)
         args = {"channel_id":"8100", "message_id":msg["id"]}
         batch = await invoke("fetch_attachment", **args)
@@ -1591,7 +1587,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                                                    "id":key[1], "components":components})
         changed = await chats.get()
         self.assertEqual((changed["event"], changed["message_id"]), ("update", msg["id"]))
-        self.assertEqual([row["id"] for row in changed["attachments"]], [text_file["id"]])
+        replacement = {"id":text_file["id"], "filename":text_file["filename"]}
+        self.assert_attachments(changed, [replacement])
 
         link = "https://example.org/share/clip"
         share = dict(message(321, "8100", link), embeds=[], attachments=[])
@@ -1616,6 +1613,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(peer.posts), posts_before)
         history = await invoke("read", channel_id="8100", limit=10)
         by_id = {row["message_id"]:row for row in history["messages"]}
+        self.assert_attachments(by_id[msg["id"]], [replacement])
         self.assertEqual(by_id[msg["id"]]["components"], changed["components"])
         gifv, = by_id[share["id"]]["embeds"]
         self.assertEqual(gifv["type"], "gifv")
@@ -1638,11 +1636,11 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["attachments"], [])
         self.assertEqual(row["components"][0]["file"]["source"], "unavailable")
         cdn_request = ("GET", urlsplit(text_file["url"]).path)
-        before = peer.requests.count(cdn_request)
+        self.assertNotIn(cdn_request, peer.requests)
         refused = await invoke("fetch_attachment", channel_id="8100", message_id=foreign["id"],
                                attachment_id=text_file["id"])
         self.assertEqual(refused, {"state":"refused", "attachment_id":text_file["id"], "reason":"unavailable"})
-        self.assertEqual(peer.requests.count(cdn_request), before)
+        self.assertNotIn(cdn_request, peer.requests)
 
     async def posted_echo(self, chats, message_id, reply_to):
         echo = await asyncio.wait_for(chats.get(), 6)
@@ -1833,7 +1831,8 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((pending["state"], pending["send_id"]), ("unknown", image_id))
             self.assertEqual(await invoke("post", **image), {"state": "unknown"})
             await peer.create(ws, image_post)
-            await self.posted_echo(chats, image_post["id"], None)
+            echo = await self.posted_echo(chats, image_post["id"], None)
+            self.assert_attachments(echo, image_post["attachments"])
             recovered = await invoke("read", **lookup)
             self.assertNotIn("privacy_memory", recovered)
             self.assertNotIn("bot_exchange_limit", recovered)
@@ -1907,6 +1906,7 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["message_id"], own["id"])
                 echo = await self.posted_echo(chats, own["id"], None)
                 self.assertEqual((echo["text"], echo["attachments"][0]["filename"]), (caption, filename))
+                self.assert_attachments(echo, own["attachments"])
                 replay = await invoke("post", **draft)
                 self.assertEqual((replay["state"], replay["message_id"]), ("posted", own["id"]))
                 receipt = await invoke("read", channel_id=draft["channel_id"], send_id=draft["send_id"])

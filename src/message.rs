@@ -6,6 +6,7 @@ mod media;
 use media::{Role, Uploads};
 
 use crate::config::{Config, Route, valid_id};
+use crate::uploads::MAX_ATTACHMENTS;
 use serde_json::{Map, Value, json};
 
 const ROW_LIMIT: usize = 60 * 1024;
@@ -32,9 +33,7 @@ pub fn ascii_json_len(v: &Value) -> usize {
         Value::Bool(false) => 5,
         Value::Number(n) => n.to_string().len(),
         Value::String(s) => str_len(s),
-        Value::Array(a) => {
-            2 + a.len().saturating_sub(1) + a.iter().map(ascii_json_len).sum::<usize>()
-        }
+        Value::Array(a) => array_len(a),
         Value::Object(m) => obj_len(m),
     }
 }
@@ -155,7 +154,7 @@ pub(crate) fn emoji(v: &Value, config: &Config) -> Option<Value> {
 }
 
 pub(crate) fn attachment(v: &Value, config: &Config) -> Option<Value> {
-    let mut out = json!({"id": id(&v["id"])?});
+    let mut out = json!({"id": id(&v["id"])?, "fetch_via":"discord.fetch_attachment"});
     texts(
         &mut out,
         v,
@@ -325,14 +324,10 @@ pub fn project(
     bot_id: &str,
     config: &Config,
 ) -> Option<Value> {
-    finish_projection(
-        fields(raw, route, channel_name, bot_id, config, false)?,
-        None,
-    )
+    finish_projection(fields(raw, route, channel_name, bot_id, config, false)?)
 }
 
-/// Apply live trigger policy to a complete source. Delivery can then add a
-/// verified image before applying the same size limit as history.
+/// Apply live trigger policy before the delivery and history size limit.
 pub(crate) fn project_fields(
     raw: &Value,
     route: &Route,
@@ -479,7 +474,7 @@ fn fields(
     Some(out)
 }
 
-pub(crate) fn finish_projection(mut out: Value, attachment_id: Option<&str>) -> Option<Value> {
+pub(crate) fn finish_projection(mut out: Value) -> Option<Value> {
     // The journal can replace a short parent state with "unavailable" after
     // projection, including on text-only replies. Reserve space before trimming.
     let reserve = if out["reply_to"].is_string() {
@@ -489,7 +484,7 @@ pub(crate) fn finish_projection(mut out: Value, attachment_id: Option<&str>) -> 
         0
     };
     let row_limit = ROW_LIMIT - reserve;
-    limit(&mut out, attachment_id, row_limit);
+    limit(&mut out, row_limit);
     (ascii_json_len(&out) <= row_limit).then_some(out)
 }
 
@@ -509,6 +504,27 @@ fn fit(key: &str, value: &mut Value, budget: usize) -> bool {
     match value {
         Value::String(s) if budget >= 2 || key == "text" => {
             fit_string(s, budget);
+            true
+        }
+        // Keep every upload usable even when text or one large description
+        // exhausts the row budget. Discard optional fields before any IDs.
+        Value::Array(rows) if key == "attachments" && rows.len() <= MAX_ATTACHMENTS => {
+            for fields in [
+                &["description"][..],
+                &["filename"],
+                &["content_type", "width", "height", "duration_secs", "size"],
+            ] {
+                for row in rows.iter_mut() {
+                    for field in fields {
+                        row.as_object_mut()
+                            .expect("projected upload")
+                            .remove(*field);
+                    }
+                }
+                if array_len(rows) <= budget {
+                    break;
+                }
+            }
             true
         }
         Value::Array(a) if budget >= 2 => {
@@ -545,6 +561,10 @@ fn fit(key: &str, value: &mut Value, budget: usize) -> bool {
     }
 }
 
+fn array_len(a: &[Value]) -> usize {
+    2 + a.len().saturating_sub(1) + a.iter().map(ascii_json_len).sum::<usize>()
+}
+
 fn obj_len(m: &Map<String, Value>) -> usize {
     2 + m.len().saturating_sub(1)
         + m.iter()
@@ -552,29 +572,7 @@ fn obj_len(m: &Map<String, Value>) -> usize {
             .sum::<usize>()
 }
 
-// Even when optional descriptors exceed the budget, keep the chosen attachment's
-// identity across restart. Give other descriptors their remaining space in order.
-fn fit_attachments(rows: &mut Vec<Value>, id: &str, budget: usize) {
-    let selected = rows
-        .iter_mut()
-        .find(|row| row["id"] == id)
-        .expect("candidate has a projected attachment descriptor");
-    if ascii_json_len(selected) + 2 > budget {
-        *selected = json!({"id":id});
-    }
-    let mut used = 2 + ascii_json_len(selected);
-    let mut prefix_fits = true;
-    rows.retain(|row| {
-        if row["id"] == id {
-            return true;
-        }
-        used += 1 + ascii_json_len(row);
-        prefix_fits &= used <= budget;
-        prefix_fits
-    });
-}
-
-fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
+fn limit(out: &mut Value, row_limit: usize) {
     let mut size = ascii_json_len(out);
     if size <= row_limit {
         return;
@@ -610,6 +608,20 @@ fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
         if key == "reply_context" && m.get(key).is_none_or(|v| v.get("text").is_none()) {
             continue;
         }
+        // Only the bounded upload inventory can reserve space for all IDs.
+        // Larger malformed arrays use the normal collection prefix limit.
+        if key == "attachments"
+            && let Some(rows) = m.get(key).and_then(Value::as_array)
+            && rows.len() <= MAX_ATTACHMENTS
+            && rows.iter().all(|row| {
+                row.as_object().is_some_and(|f| {
+                    f.keys()
+                        .all(|key| matches!(key.as_str(), "id" | "fetch_via"))
+                })
+            })
+        {
+            continue;
+        }
         let Some(mut value) = m.remove(key) else {
             continue;
         };
@@ -620,14 +632,7 @@ fn limit(out: &mut Value, attachment_id: Option<&str>, row_limit: usize) {
             truncated.push(Value::from(key));
         }
         let budget = row_limit.saturating_sub(size + entry);
-        let keep = if key == "attachments"
-            && let (Some(rows), Some(id)) = (value.as_array_mut(), attachment_id)
-        {
-            fit_attachments(rows, id, budget);
-            true
-        } else {
-            fit(key, &mut value, budget)
-        };
+        let keep = fit(key, &mut value, budget);
         if keep {
             size += entry + ascii_json_len(&value);
             m.insert(key.into(), value);
@@ -878,7 +883,7 @@ mod tests {
         assert_eq!(out["display_name"], "Global");
         assert_eq!(
             out["attachments"],
-            json!([{"id":"8501","filename":"p.png","size":11,"width":null}])
+            json!([{"id":"8501","filename":"p.png","size":11,"width":null,"fetch_via":"discord.fetch_attachment"}])
         );
         assert_eq!(
             out["mentions"],
@@ -970,10 +975,35 @@ mod tests {
             "components":[{"content":"y".repeat(200)}],
             "truncated_fields":["components"]
         });
-        limit(&mut row, None, 120);
+        limit(&mut row, 120);
         assert_eq!(row["truncated_fields"], json!(["components", "embeds"]));
         assert_eq!(row["text"], "visible");
         assert!(ascii_json_len(&row) <= 120);
+    }
+
+    #[test]
+    fn minimal_uploads_survive_long_text_without_a_spurious_truncation_marker() {
+        for files in [
+            json!([]),
+            json!([{"id":"85","fetch_via":"discord.fetch_attachment"}]),
+        ] {
+            let mut body = json!({"text":"x".repeat(500), "attachments":files});
+            limit(&mut body, 200);
+            assert_eq!(body["attachments"], files);
+            assert_eq!(body["truncated_fields"], json!(["text"]));
+            assert!(ascii_json_len(&body) <= 200);
+        }
+    }
+
+    #[test]
+    fn excessive_upload_inventory_does_not_suppress_the_message() {
+        let mut raw = message();
+        raw["attachments"] = (1..=1500).map(|n| json!({"id":n.to_string()})).collect();
+        let body = view(&raw, &config()).unwrap();
+        assert_eq!(body["text"], raw["content"]);
+        assert_eq!(body["truncated_fields"], json!(["attachments"]));
+        assert_eq!(body["attachments"][0]["id"], "1");
+        assert!(ascii_json_len(&body) <= ROW_LIMIT);
     }
 
     #[test]

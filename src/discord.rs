@@ -15,7 +15,6 @@ mod attachment_fixture;
 mod avatar;
 mod cdn;
 mod fetch_attachment;
-mod inbound_image;
 mod mutation;
 mod outbox;
 mod reactions;
@@ -46,7 +45,6 @@ pub struct Discord {
 pub(crate) enum DeliveryView {
     Ready {
         body: Value,
-        image: Option<crate::media::PreparedImage>,
         observation: Option<SourceRevision>,
     },
     Withhold {
@@ -298,16 +296,11 @@ impl Discord {
         self.config.routes.get(id).ok_or(Failure::Forbidden)
     }
 
-    fn finish_delivery(
-        &self,
-        route: &Route,
-        mut body: Value,
-        attachment_id: Option<&str>,
-    ) -> Result<Value> {
+    fn finish_delivery(&self, route: &Route, mut body: Value) -> Result<Value> {
         // Even metadata-only events can predate a policy change. Apply the
         // current policy before reserving space for optional content.
         self.config.stamp_policy(&route.channel_id, &mut body);
-        crate::message::finish_projection(body, attachment_id).ok_or(Failure::Unavailable)
+        crate::message::finish_projection(body).ok_or(Failure::Unavailable)
     }
 
     /// A pending envelope may outlive its source, its quoted parent, a
@@ -321,180 +314,146 @@ impl Discord {
         let queued = &item.body;
         let deadline = Instant::now() + Duration::from_secs(30);
         let check = async {
-            let mut staged = None;
-            loop {
-                if self.route(&route.channel_id)? != route {
-                    return Err(Failure::Forbidden);
-                }
-                let bot = self.bot_with_content_access(deadline).await?;
-                let channel = self.channel(route, deadline).await?;
-                let permissions = self.history_permission(&channel, &bot, deadline).await?;
-                let send = if matches!(channel["type"].as_u64(), Some(10..=12)) {
-                    1 << 38
-                } else {
-                    1 << 11
-                };
-                let required = send | (1 << 15); // ATTACH_FILES
-                if permissions & required != required {
-                    return Err(Failure::Forbidden);
-                }
-                if queued["event"] == "reactions" {
-                    return self
-                        .reaction_view(journal, route, queued, &bot, deadline)
-                        .await;
-                }
-                if queued.get("text").is_none() {
-                    return Ok(DeliveryView::Ready {
-                        body: self.finish_delivery(route, queued.clone(), None)?,
-                        image: None,
-                        observation: None,
-                    });
-                }
-                let id = queued["message_id"]
-                    .as_str()
-                    .filter(|id| valid_id(id))
-                    .ok_or(Failure::Invalid)?;
-                let raw = match self.get_message(route, id, deadline).await {
-                    Err(Failure::Missing) => {
-                        return Ok(DeliveryView::Withhold {
-                            state: "deleted",
-                            edited_at: None,
-                        });
-                    }
-                    result => result?,
-                };
-                if raw["id"] != id
-                    || raw["author"]["id"] != queued["author_id"]
-                    || raw["channel_id"] != route.channel_id
-                    || raw
-                        .get("guild_id")
-                        .is_some_and(|guild| guild != &route.guild_id)
-                {
+            if self.route(&route.channel_id)? != route {
+                return Err(Failure::Forbidden);
+            }
+            let bot = self.bot_with_content_access(deadline).await?;
+            let channel = self.channel(route, deadline).await?;
+            let permissions = self.history_permission(&channel, &bot, deadline).await?;
+            let send = if matches!(channel["type"].as_u64(), Some(10..=12)) {
+                1 << 38
+            } else {
+                1 << 11
+            };
+            let required = send | (1 << 15); // ATTACH_FILES
+            if permissions & required != required {
+                return Err(Failure::Forbidden);
+            }
+            if queued["event"] == "reactions" {
+                return self
+                    .reaction_view(journal, route, queued, &bot, deadline)
+                    .await;
+            }
+            if queued.get("text").is_none() {
+                return Ok(DeliveryView::Ready {
+                    body: self.finish_delivery(route, queued.clone())?,
+                    observation: None,
+                });
+            }
+            let id = queued["message_id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .ok_or(Failure::Invalid)?;
+            let raw = match self.get_message(route, id, deadline).await {
+                Err(Failure::Missing) => {
                     return Ok(DeliveryView::Withhold {
-                        state: "unavailable",
+                        state: "deleted",
                         edited_at: None,
                     });
                 }
-                let mut fresh = crate::message::project_fields(
-                    &raw,
-                    route,
-                    channel["name"].as_str(),
-                    &bot,
-                    &self.config,
-                );
-                let precise = crate::intake::precise_delivery_revision(
-                    &raw,
-                    fresh.as_mut(),
-                    &route.guild_id,
-                    item,
-                );
-                // A newly filtered edit must be able to invalidate the same
-                // pending source without moving its high-resolution clock back.
-                let timestamp = if precise.is_some() { queued } else { &raw };
-                let edited_at =
-                    crate::message::timestamp(&timestamp["edited_timestamp"]).map(str::to_owned);
-                let Some(mut body) = fresh else {
-                    let filtered = !raw["webhook_id"].is_null()
-                        || raw["content"]
-                            .as_str()
-                            .is_some_and(|s| self.config.inbound_text(s).is_none());
-                    let state = if filtered { "filtered" } else { "unavailable" };
-                    if queued["event"] == "update" {
-                        let revision = format!(
-                            "{state}:{}",
-                            crate::intake::author_revision_in_guild(
-                                &raw,
-                                None,
-                                Some(&route.guild_id)
-                            )
-                        );
-                        let body = json!({
-                            "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
-                            "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
-                            "context_state": state,
-                        });
-                        return Ok(DeliveryView::Ready {
-                            body: self.finish_delivery(route, body, None)?,
-                            image: None,
-                            observation: Some(SourceRevision {
-                                revision,
-                                edited_at,
-                            }),
-                        });
-                    }
-                    return Ok(DeliveryView::Withhold { state, edited_at });
-                };
-                // Recheck the peer policy after restart. A bot that was
-                // background traffic at intake cannot become a new trigger.
-                if queued["author_is_bot"] != body["author_is_bot"] {
-                    return Ok(DeliveryView::Withhold {
-                        state: "unavailable",
-                        edited_at,
-                    });
-                }
-                if queued["event"] != "create" || queued["is_agent_trigger"] != true {
-                    body.as_object_mut()
-                        .expect("projected message")
-                        .remove("is_agent_trigger");
-                }
-                // A REST row can omit the referenced message. Its author is
-                // immutable, so a verified same-parent bot reply still addresses us.
-                if body["event"] == "create"
-                    && body["type"] == 19
-                    && body["reply_to"].is_string()
-                    && body["reply_to"] == queued["reply_to"]
-                    && queued["reply_context"]["author_id"].as_str() == Some(bot.as_str())
-                {
-                    body["is_direct_address"] = true.into();
-                }
-                if queued["event"] == "update" {
-                    body["event"] = "update".into();
-                } else if queued["event"] != body["event"] {
-                    return Ok(DeliveryView::Withhold {
-                        state: "unavailable",
-                        edited_at,
-                    });
-                }
-                let revision = precise.unwrap_or_else(|| {
-                    crate::intake::author_revision_in_guild(
-                        &raw,
-                        body["reply_to"].as_str(),
-                        Some(&route.guild_id),
-                    )
-                });
-                let candidate = if body["author_id"] == bot {
-                    None
-                } else {
-                    crate::intake::image_candidate(&raw)
-                };
-                let mut image = None;
-                if item.matches_revision(&revision)
-                    && let Some(candidate) = &candidate
-                {
-                    let decision = if item.image_refused {
-                        inbound_image::Decision::Deliver(Err("download_failed"))
-                    } else {
-                        inbound_image::stage(self, route, candidate, &mut staged).await
-                    };
-                    match decision {
-                        inbound_image::Decision::Recheck => continue,
-                        inbound_image::Decision::Wait => return Ok(DeliveryView::Wait),
-                        inbound_image::Decision::Deliver(result) => {
-                            body["image"] = inbound_image::metadata(candidate.id, &result);
-                            image = result.ok();
-                        }
-                    }
-                }
-                let body = self.finish_delivery(route, body, candidate.map(|c| c.id))?;
-                return Ok(DeliveryView::Ready {
-                    body,
-                    image,
-                    observation: Some(SourceRevision {
-                        revision,
-                        edited_at,
-                    }),
+                result => result?,
+            };
+            if raw["id"] != id
+                || raw["author"]["id"] != queued["author_id"]
+                || raw["channel_id"] != route.channel_id
+                || raw
+                    .get("guild_id")
+                    .is_some_and(|guild| guild != &route.guild_id)
+            {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at: None,
                 });
             }
+            let mut fresh = crate::message::project_fields(
+                &raw,
+                route,
+                channel["name"].as_str(),
+                &bot,
+                &self.config,
+            );
+            let precise = crate::intake::precise_delivery_revision(
+                &raw,
+                fresh.as_mut(),
+                &route.guild_id,
+                item,
+            );
+            // A newly filtered edit must be able to invalidate the same
+            // pending source without moving its high-resolution clock back.
+            let timestamp = if precise.is_some() { queued } else { &raw };
+            let edited_at =
+                crate::message::timestamp(&timestamp["edited_timestamp"]).map(str::to_owned);
+            let Some(mut body) = fresh else {
+                let filtered = !raw["webhook_id"].is_null()
+                    || raw["content"]
+                        .as_str()
+                        .is_some_and(|s| self.config.inbound_text(s).is_none());
+                let state = if filtered { "filtered" } else { "unavailable" };
+                if queued["event"] == "update" {
+                    let revision = format!(
+                        "{state}:{}",
+                        crate::intake::author_revision_in_guild(&raw, None, Some(&route.guild_id))
+                    );
+                    let body = json!({
+                        "v":1, "event":"update", "guild_id":route.guild_id, "channel_id":route.channel_id,
+                        "message_id":id, "author_id":queued["author_id"], "is_owner_message":queued["is_owner_message"],
+                        "context_state": state,
+                    });
+                    return Ok(DeliveryView::Ready {
+                        body: self.finish_delivery(route, body)?,
+                        observation: Some(SourceRevision {
+                            revision,
+                            edited_at,
+                        }),
+                    });
+                }
+                return Ok(DeliveryView::Withhold { state, edited_at });
+            };
+            // Recheck the peer policy after restart. A bot that was
+            // background traffic at intake cannot become a new trigger.
+            if queued["author_is_bot"] != body["author_is_bot"] {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at,
+                });
+            }
+            if queued["event"] != "create" || queued["is_agent_trigger"] != true {
+                body.as_object_mut()
+                    .expect("projected message")
+                    .remove("is_agent_trigger");
+            }
+            // A REST row can omit the referenced message. Its author is
+            // immutable, so a verified same-parent bot reply still addresses us.
+            if body["event"] == "create"
+                && body["type"] == 19
+                && body["reply_to"].is_string()
+                && body["reply_to"] == queued["reply_to"]
+                && queued["reply_context"]["author_id"].as_str() == Some(bot.as_str())
+            {
+                body["is_direct_address"] = true.into();
+            }
+            if queued["event"] == "update" {
+                body["event"] = "update".into();
+            } else if queued["event"] != body["event"] {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at,
+                });
+            }
+            let revision = precise.unwrap_or_else(|| {
+                crate::intake::author_revision_in_guild(
+                    &raw,
+                    body["reply_to"].as_str(),
+                    Some(&route.guild_id),
+                )
+            });
+            Ok(DeliveryView::Ready {
+                body: self.finish_delivery(route, body)?,
+                observation: Some(SourceRevision {
+                    revision,
+                    edited_at,
+                }),
+            })
         };
         match timeout_at(deadline, check).await {
             Ok(Ok(view)) => view,

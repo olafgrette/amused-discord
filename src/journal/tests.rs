@@ -228,49 +228,26 @@ fn discarded_reaction_target_does_not_lose_a_sibling_and_pending_state_expires()
 }
 
 #[test]
-fn a_confirmed_image_refusal_survives_restart_and_changes_the_next_claim() {
-    let (root, journal, route) = setup();
-    let body = envelope(&route, "create", "30");
-    journal.enqueue(&route, "original", &body, NOW).unwrap();
-    let first = head(&journal, &route, NOW);
-    assert!(journal.claim_item(&route, &first, NOW).unwrap());
-    journal
-        .settle(first.id, Delivery::RetryAsText, NOW)
-        .unwrap();
-    drop(journal);
-
-    let journal = Journal::open(&root.path().join("state")).unwrap();
-    let fallback = head(&journal, &route, NOW + 2);
-    assert_eq!(fallback.id, first.id);
-    assert!(fallback.image_refused);
-    assert!(!journal.claim_item(&route, &first, NOW + 2).unwrap());
-    assert!(journal.claim_item(&route, &fallback, NOW + 2).unwrap());
-    journal.accept(fallback.id, "caption-ack", NOW + 2).unwrap();
-    assert!(journal.peek(&route, NOW + 2).unwrap().is_none());
-}
-
-#[test]
-fn transient_image_failures_retry_before_falling_back_across_restart() {
-    let (root, journal, route) = setup();
+fn retry_backoff_survives_restart_and_caps_at_one_minute() {
+    let (root, mut journal, route) = setup();
     journal
         .enqueue(&route, "original", &envelope(&route, "create", "30"), NOW)
         .unwrap();
-    for (now, delay) in [(NOW, 1), (NOW + 1, 2)] {
+    let mut now = NOW;
+    for delay in [1, 2, 4, 8, 16, 32, 60, 60] {
         let item = head(&journal, &route, now);
-        assert!(!item.image_refused);
         assert!(journal.claim_item(&route, &item, now).unwrap());
-        journal.settle(item.id, Delivery::RetryImage, now).unwrap();
-        assert!(journal.peek(&route, now + delay - 1).unwrap().is_none());
+        journal.settle(item.id, Delivery::Retry, now).unwrap();
+        if delay == 2 {
+            journal = journal.reopen_for_test(&root.path().join("state"));
+        }
+        now += delay;
+        assert!(journal.peek(&route, now - 1).unwrap().is_none());
     }
-    drop(journal);
-    let journal = Journal::open(&root.path().join("state")).unwrap();
-    let item = head(&journal, &route, NOW + 3);
-    assert!(!item.image_refused);
-    assert!(journal.claim_item(&route, &item, NOW + 3).unwrap());
-    journal
-        .settle(item.id, Delivery::RetryImage, NOW + 3)
-        .unwrap();
-    assert!(head(&journal, &route, NOW + 3).image_refused);
+    let item = head(&journal, &route, now);
+    assert!(journal.claim_item(&route, &item, now).unwrap());
+    journal.accept(item.id, "ack", now).unwrap();
+    assert!(journal.peek(&route, now).unwrap().is_none());
 }
 
 fn route(channel: &str, session: u128) -> Route {
@@ -788,8 +765,7 @@ fn restart_closes_only_in_flight_envelopes_and_retains_no_settled_text() {
         .unwrap();
     let id = head(&j, &r, NOW).id;
     assert!(j.claim(&r, id, NOW).unwrap());
-    drop(j);
-    let j = Journal::open(&dir).unwrap();
+    let j = j.reopen_for_test(&dir);
     assert_eq!(row(&j, id), Some(("unknown".into(), false)));
     assert!(
         !fs::read(dir.join(DATABASE))

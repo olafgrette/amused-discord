@@ -8,6 +8,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use url::Url;
 
 const DISCORD_CDN: &str = "https://cdn.discordapp.com";
+pub(crate) const MAX_ATTACHMENTS: usize = 10;
 
 // Check the original path before URL parsing can normalize dot segments or backslashes.
 pub(crate) fn attachment_source(

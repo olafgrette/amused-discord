@@ -1,11 +1,9 @@
 use super::Discord;
 use crate::config::Config;
-use crate::journal::Journal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -19,8 +17,6 @@ pub(super) fn png() -> Vec<u8> {
 pub(super) struct Fixture {
     pub(super) discord: Discord,
     listener: TcpListener,
-    pub(super) journal: Journal,
-    _dir: TempDir,
 }
 
 pub(super) struct Step {
@@ -89,13 +85,7 @@ impl Fixture {
         let config = Arc::new(Config::load(&path, None).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let discord = Discord::loopback(config, listener.local_addr().unwrap().port());
-        let journal = Journal::open(&dir.path().join("state")).unwrap();
-        Self {
-            discord,
-            listener,
-            journal,
-            _dir: dir,
-        }
+        Self { discord, listener }
     }
 
     pub(super) fn message(&self) -> Value {

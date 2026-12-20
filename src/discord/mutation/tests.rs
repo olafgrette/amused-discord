@@ -222,7 +222,8 @@ async fn clears_filtered_caption_preserves_files_and_reports_only_admitted_descr
     assert_eq!(
         receipt,
         json!({"state":"edited", "channel_id":"81", "message_id":"101", "text":"",
-        "attachments":[{"id":"431","content_type":"image/png","filename":"art.png"},{"id":"432","filename":"report.txt"}]})
+        "attachments":[{"id":"431","content_type":"image/png","filename":"art.png","fetch_via":"discord.fetch_attachment"},
+                       {"id":"432","filename":"report.txt","fetch_via":"discord.fetch_attachment"}]})
     );
     fixture.finish().await;
 }
@@ -251,7 +252,8 @@ async fn clears_a_file_caption_and_reconciles_lost_responses_by_attachment_id() 
         let result = fixture.call("discord.edit", edit("")).await;
         assert_eq!(
             result,
-            json!({"state":"edited","channel_id":"81","message_id":"101","text":"","attachments":after["attachments"]})
+            json!({"state":"edited","channel_id":"81","message_id":"101","text":"",
+                "attachments":[{"id":"432","filename":filename,"content_type":mime,"fetch_via":"discord.fetch_attachment"}]})
         );
         fixture.finish().await;
     }
@@ -284,7 +286,7 @@ async fn retries_only_after_429_then_reconciles_malformed_success_from_same_id()
     assert_eq!(
         receipt,
         json!({"state":"edited","message_id":"101","channel_id":"81","text":submitted,
-        "attachments":[{"id":"341","filename":"new.png"}]})
+        "attachments":[{"id":"341","filename":"new.png","fetch_via":"discord.fetch_attachment"}]})
     );
     fixture.finish().await;
 }
