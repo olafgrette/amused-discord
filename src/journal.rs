@@ -17,6 +17,7 @@ use crate::config::{Route, valid_id};
 
 mod avatar;
 mod outbound;
+pub(crate) mod reactions;
 pub(crate) mod scratchpad;
 pub use outbound::{ExpectedFile, StagedUpload};
 pub(crate) use outbound::{MAX_CONTEXT, PostDispatch};
@@ -151,7 +152,7 @@ impl Journal {
                 UNIQUE (guild_id, channel_id, message_id, event, revision_hash, basis_id)
              );
              CREATE VIEW IF NOT EXISTS message_observations AS
-                SELECT * FROM envelopes WHERE event <> 'receipt';
+                SELECT * FROM envelopes WHERE event NOT IN ('receipt','reactions');
              CREATE INDEX IF NOT EXISTS route_fifo
                 ON envelopes(guild_id, channel_id, session_id, id) WHERE body IS NOT NULL;
              CREATE INDEX IF NOT EXISTS pending_expiry
@@ -276,6 +277,7 @@ impl Journal {
             [now.saturating_sub(RETENTION)],
         )?;
         outbound::prune(&tx, now)?;
+        reactions::prune(&tx, now)?;
         scratchpad::prune(&tx, now)?;
         let result = op(&tx)?;
         tx.commit()?;
@@ -642,6 +644,7 @@ impl Journal {
 
     pub fn peek(&self, route: &Route, now: i64) -> Result<Option<Item>> {
         self.transaction(now, |tx| {
+            reactions::queue_due(tx, route, now)?;
             let Some(id) = ready_head(tx, route, now)? else {
                 return Ok(None);
             };
@@ -884,7 +887,8 @@ fn bound_backlog(
 ) -> Result<Option<(&'static str, i64)>> {
     let oldest: Option<i64> = tx
         .query_row(
-            "SELECT min(CASE WHEN state='pending' THEN id END) FROM envelopes
+            "SELECT coalesce(min(CASE WHEN state='pending' AND event='reactions' THEN id END),
+                             min(CASE WHEN state='pending' THEN id END)) FROM envelopes
          WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3 AND body IS NOT NULL
          HAVING count(*) > ?4",
             params![

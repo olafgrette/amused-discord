@@ -6,7 +6,7 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
         Arc,
@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use url::Url;
 
 const GATEWAY: &str = "wss://gateway.discord.gg/";
-const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 15);
+const INTENTS: u32 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15);
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 const PENDING_LIMIT: usize = 8;
 const REGIONAL_RESUME_LIMIT: u8 = 3;
@@ -39,6 +39,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub struct GatewayControl {
     stop: watch::Receiver<bool>,
     latest_live_ms: Arc<AtomicU64>,
+    pub(crate) reaction_routes: BTreeMap<String, String>,
 }
 
 impl GatewayControl {
@@ -46,6 +47,7 @@ impl GatewayControl {
         Self {
             stop,
             latest_live_ms: Arc::new(AtomicU64::new(previous_live_ms)),
+            reaction_routes: BTreeMap::new(),
         }
     }
 
@@ -98,6 +100,7 @@ struct Session {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
+    reaction_routes: BTreeMap<String, String>,
     pending: VecDeque<Dispatch>,
     last_identify: Option<Instant>,
     failed_regional_resumes: u8,
@@ -365,10 +368,23 @@ impl State {
         if seq <= session.seq {
             return Ok(());
         }
-        if matches!(
+        // The guild intent covers other rooms too. Do not buffer their events.
+        let reaction = matches!(
             kind.as_str(),
-            "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK"
-        ) {
+            "MESSAGE_REACTION_ADD"
+                | "MESSAGE_REACTION_REMOVE"
+                | "MESSAGE_REACTION_REMOVE_ALL"
+                | "MESSAGE_REACTION_REMOVE_EMOJI"
+        ) && payload.d["channel_id"]
+            .as_str()
+            .and_then(|c| self.reaction_routes.get(c))
+            .is_some_and(|g| payload.d["guild_id"] == *g);
+        if reaction
+            || matches!(
+                kind.as_str(),
+                "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK"
+            )
+        {
             self.pending.push_back(Dispatch {
                 bot_id: session.bot_id.clone(),
                 kind,
@@ -485,6 +501,7 @@ async fn supervise(
         .endpoint(initial)
         .map_err(|_| anyhow!("invalid initial gateway origin"))?;
     let mut state = State::start(control.latest_live_ms(), now_ms());
+    state.reaction_routes.clone_from(&control.reaction_routes);
     let mut stop = control.stop.clone();
     // A dropped sender also requests shutdown. Check the current value on the first poll.
     let stopped = stop.wait_for(|requested| *requested);

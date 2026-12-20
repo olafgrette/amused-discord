@@ -8,6 +8,113 @@ const BOT: &str = "8400";
 const CHANNEL: &str = "8100";
 const OWNER: &str = "8300";
 
+fn reaction(user: &str) -> Value {
+    json!({"guild_id":"8000", "channel_id":CHANNEL, "message_id":"8200",
+        "message_author_id":BOT, "user_id":user, "member":{"user":{"id":user}},
+        "emoji":{"name":"👍","id":null}, "type":0, "burst":false})
+}
+
+#[tokio::test]
+async fn reactions_require_routed_own_post_and_matching_human_member() {
+    let f = Fixture::new().await;
+    let mut events = vec![event("MESSAGE_REACTION_ADD", reaction(BOT))];
+    for (pointer, value) in [
+        ("/channel_id", json!("999")),
+        ("/guild_id", json!("8020")),
+        ("/message_author_id", json!("8301")),
+        ("/message_author_id", Value::Null),
+        ("/user_id", json!("8301")),
+        ("/member", Value::Null),
+        ("/member/user", json!({"id":OWNER,"bot":true})),
+        ("/member/user", json!({"id":OWNER,"bot":"false"})),
+        ("/member/user", json!({"id":OWNER,"system":true})),
+        ("/emoji/id", json!("bad")),
+        ("/emoji/name", json!("withheld")),
+        ("/type", json!(1)),
+    ] {
+        let mut bad = reaction(OWNER);
+        *bad.pointer_mut(pointer).unwrap() = value;
+        events.push(event("MESSAGE_REACTION_ADD", bad));
+    }
+    let mut no_author = reaction(OWNER);
+    no_author
+        .as_object_mut()
+        .unwrap()
+        .remove("message_author_id");
+    events.push(event("MESSAGE_REACTION_ADD", no_author.clone()));
+    f.ingest(events).await;
+    let route = &f.config.routes[CHANNEL];
+    assert!(
+        f.journal
+            .peek(route, crate::now_seconds() + 15)
+            .unwrap()
+            .is_none()
+    );
+    let mut own = message("8200", BOT, "Proceed?");
+    own["author"]["bot"] = true.into();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", own),
+        event("MESSAGE_REACTION_ADD", no_author),
+    ])
+    .await;
+    assert_eq!(f.drain(CHANNEL).len(), 1);
+    let batch = f
+        .journal
+        .peek(route, crate::now_seconds() + 15)
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.body["targets"]["8200"][0]["user_id"], OWNER);
+}
+
+#[tokio::test]
+async fn reaction_voting_letters_are_accepted_as_single_emoji() {
+    let f = Fixture::new().await;
+    let mut vote = reaction(OWNER);
+    vote["emoji"]["name"] = "🇦".into();
+    f.ingest(vec![event("MESSAGE_REACTION_ADD", vote)]).await;
+    let item = f
+        .journal
+        .peek(&f.config.routes[CHANNEL], crate::now_seconds() + 11)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.body["targets"]["8200"][0]["emoji"]["name"], "🇦");
+}
+
+#[tokio::test]
+async fn reaction_clear_uses_custom_id_and_only_known_reactors() {
+    let f = Fixture::new().await;
+    let mut custom = reaction("8301");
+    custom["emoji"] = json!({"id":"9999","name":"withheld"});
+    let mut other = custom.clone();
+    other["burst"] = true.into();
+    other["type"] = 1.into();
+    f.ingest(vec![
+        event("MESSAGE_REACTION_ADD", reaction(OWNER)),
+        event("MESSAGE_REACTION_ADD", custom.clone()),
+        event("MESSAGE_REACTION_ADD", other),
+    ])
+    .await;
+    let route = &f.config.routes[CHANNEL];
+    let now = crate::now_seconds() + 15;
+    let batch = f.journal.peek(route, now).unwrap().unwrap();
+    assert_eq!(batch.body["targets"]["8200"].as_array().unwrap().len(), 3);
+    assert!(!batch.body.to_string().contains("withheld"));
+    assert!(f.journal.claim_item(route, &batch, now).unwrap());
+    f.journal.settle(batch.id, Delivery::Accepted, now).unwrap();
+    let clear = json!({"guild_id":"8000","channel_id":CHANNEL,"message_id":"8200",
+        "emoji":{"id":"9999","name":"renamed"}});
+    f.ingest(vec![event("MESSAGE_REACTION_REMOVE_EMOJI", clear)])
+        .await;
+    let batch = f.journal.peek(route, now + 15).unwrap().unwrap();
+    let items = batch.body["targets"]["8200"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|c| c["action"] == "remove" && c["user_id"] == "8301")
+    );
+}
+
 #[tokio::test]
 async fn withheld_duplicate_creates_withdraw_note_authority_on_an_ordinary_route() {
     let f = Fixture::new().await;

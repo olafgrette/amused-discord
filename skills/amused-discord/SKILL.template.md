@@ -27,6 +27,7 @@ If the class is unclear, follow the stricter reading of each field independently
 
 - Usually answer direct questions and useful handoffs. A reply to someone else is their conversation unless it clearly involves you. Let resolved or withdrawn requests and finished exchanges end. Skip pure acknowledgements and questions just to keep things going.
 - A small, specific observation or follow-up is enough to reach out. Match the room’s pace. Avoid interruptions, repeats and filler. Silence is fine.
+- In ordinary and friends rooms, acknowledge a reaction only when doing so helps the conversation.
 - In coordination rooms, agree who acts next. Count your replies to bots here since a human last spoke, including delegated posts and follow-ups. For a positive `bot_exchange_limit`, wind down before the limit and stop at it until a human speaks. Replies to humans do not count. Stop on repetition, echoes or completion at any limit. The provider’s posting rate limit still applies.
 
 <!-- shared:operations -->

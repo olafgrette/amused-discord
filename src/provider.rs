@@ -611,7 +611,10 @@ impl Bridge {
                         .scratchpad_context(&self.journal, route, &item.body)
                         .await;
                 }
-                let view = self.discord.delivery_view(route, &item).await;
+                let view = self
+                    .discord
+                    .delivery_view(&self.journal, route, &item)
+                    .await;
                 if matches!(view, DeliveryView::Wait) || catalog_ready(&client.status_get().await?)
                 {
                     view
@@ -633,6 +636,12 @@ impl Bridge {
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     reconciled_head = None;
+                    continue;
+                }
+                DeliveryView::DiscardReactionTarget(message, change) => {
+                    self.journal
+                        .discard_reaction_target(item.id, &message, change, unix_seconds())
+                        .context(JournalFailure)?;
                     continue;
                 }
                 DeliveryView::Withhold { state, edited_at } => {
@@ -677,8 +686,10 @@ impl Bridge {
             };
             reconciled_head = None;
             backoff = Duration::from_secs(1);
-            body["is_owner_message"] =
-                (body["author_id"].as_str() == Some(&self.config.owner_user_id)).into();
+            if body["event"] != "reactions" {
+                body["is_owner_message"] =
+                    (body["author_id"].as_str() == Some(&self.config.owner_user_id)).into();
+            }
             if body.get("text").is_some()
                 && let Some(parent) = body["reply_to"].as_str()
                 && let Some(state) = self
@@ -781,7 +792,13 @@ impl Bridge {
                     .try_into()?,
             )?;
         }
-        let control = GatewayControl::new(stop, previous);
+        let mut control = GatewayControl::new(stop, previous);
+        control.reaction_routes = self
+            .config
+            .routes
+            .values()
+            .map(|r| (r.channel_id.clone(), r.guild_id.clone()))
+            .collect();
         let gateway = gateway(tx, control.clone());
         tokio::pin!(gateway);
         let mut terminate =

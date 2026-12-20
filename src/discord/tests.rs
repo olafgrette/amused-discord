@@ -710,6 +710,202 @@ async fn recovery_pages_fit_with_large_escaped_text_and_refilter_old_receipts() 
 }
 
 #[tokio::test]
+async fn reaction_withdrawal_survives_unavailable_edit_without_quoting_unverified_text() {
+    use crate::journal::{Delivery, reactions::Change};
+    let mut own = message("100", "Unverified question");
+    own["author"] = json!({"id":"42","bot":true});
+    own["edited_timestamp"] = "2026-01-01T00:00:11.123Z".into();
+    let mut steps = Vec::from(scopes());
+    steps.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+    steps.push(http("GET /channels/81/messages/100", 200, own));
+    let peer = Peer::new(steps).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(&dir.path().join("state")).unwrap();
+    let now = now_seconds();
+    j.reaction(
+        route,
+        "100",
+        Change::Add {
+            user: "84",
+            emoji: json!({"name":"👍","id":null}),
+            key: "👍",
+            burst: false,
+        },
+        now,
+    )
+    .unwrap();
+    let add = j.peek(route, now + 10).unwrap().unwrap();
+    assert!(j.claim_item(route, &add, now + 10).unwrap());
+    j.settle(add.id, Delivery::Accepted, now + 10).unwrap();
+    let edit = json!({"v":1,"event":"update","guild_id":"80","channel_id":"81",
+        "message_id":"100","author_id":"42","context_state":"unavailable"});
+    j.enqueue_observed(
+        route,
+        "unavailable",
+        &edit,
+        Some("2026-01-01T00:00:11.123456Z"),
+        now + 11,
+    )
+    .unwrap();
+    let item = j.peek(route, now + 11).unwrap().unwrap();
+    assert!(j.claim_item(route, &item, now + 11).unwrap());
+    j.accept(item.id, "m1", now + 11).unwrap();
+    j.reaction(route, "100", Change::Clear { key: None }, now + 12)
+        .unwrap();
+    let removal = j.peek(route, now + 22).unwrap().unwrap();
+    let DeliveryView::Ready { body, .. } = peer.discord.delivery_view(&j, route, &removal).await
+    else {
+        panic!("a missing question must not block a withdrawal");
+    };
+    let target = &body["targets"][0];
+    assert_eq!(target["message_id"], "100");
+    assert_eq!(target["context_state"], "unavailable");
+    assert!(target.get("text").is_none());
+    assert_eq!(target["changes"][0]["action"], "remove");
+    assert_eq!(target["changes"][0]["is_owner"], true);
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn reaction_owner_add_requires_live_membership_even_after_restart() {
+    let mut own = message("100", "Run it?");
+    own["author"] = json!({"id":"42","bot":true});
+    let mut steps = Vec::from(scopes());
+    steps.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+    steps.push(http("GET /channels/81/messages/100", 200, own));
+    steps.push(http(
+        "GET /channels/81/messages/100/reactions/%F0%9F%91%8D?type=0&after=83&limit=1",
+        200,
+        json!([{"id":"85"}]),
+    ));
+    let peer = Peer::new(steps).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let j = Journal::open(&path).unwrap();
+    let now = now_seconds();
+    for user in ["84", "85"] {
+        j.reaction(
+            route,
+            "100",
+            crate::journal::reactions::Change::Add {
+                user,
+                emoji: json!({"name":"👍","id":null}),
+                key: "👍",
+                burst: false,
+            },
+            now,
+        )
+        .unwrap();
+    }
+    let j = j.reopen_for_test(&path);
+    let item = j.peek(route, now + 10).unwrap().unwrap();
+    let DeliveryView::DiscardReactionTarget(id, Some(change)) =
+        peer.discord.delivery_view(&j, route, &item).await
+    else {
+        panic!("the owner withdrew while disconnected");
+    };
+    j.discard_reaction_target(item.id, &id, Some(change), now + 11)
+        .unwrap();
+    let remaining = j.peek(route, now + 11).unwrap().unwrap();
+    let changes = remaining.body["targets"]["100"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["user_id"], "85");
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn reaction_delivery_rechecks_owner_target_visibility_and_policy() {
+    let mut own = message("100", "Run it?");
+    own["author"] = json!({"id":"42","bot":true});
+    let mut steps = Vec::new();
+    let mut cases = vec![own.clone(), message("100", "Someone else's question")];
+    for (key, value) in [
+        ("id", json!("101")),
+        ("guild_id", json!("82")),
+        ("channel_id", json!("82")),
+        ("content", json!("private")),
+        ("webhook_id", json!("1")),
+    ] {
+        let mut bad = own.clone();
+        bad[key] = value;
+        cases.push(bad);
+    }
+    let count = cases.len();
+    for (index, raw) in cases.into_iter().enumerate() {
+        steps.extend(scopes());
+        steps.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+        steps.push(http("GET /channels/81/messages/100", 200, raw));
+        if index == 0 {
+            steps.push(http(
+                "GET /channels/81/messages/100/reactions/%F0%9F%91%8D?type=0&after=83&limit=1",
+                200,
+                json!([{"id":"84"}]),
+            ));
+        }
+    }
+    // REST has already switched to a later question, but its Gateway
+    // update has not arrived. Do not offer this reaction as an answer.
+    own["edited_timestamp"] = "2099-01-01T00:00:00Z".into();
+    steps.extend(scopes());
+    steps.push(perms("81", HISTORY | (1 << 11) | (1 << 15)));
+    steps.push(http("GET /channels/81/messages/100", 200, own));
+    let peer = Peer::new(steps).await;
+    let route = &peer.discord.config.routes["81"];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let now = now_seconds();
+    let emoji = json!({"name":"👍","id":null});
+    for user in ["84", "83"] {
+        journal
+            .reaction(
+                route,
+                "100",
+                crate::journal::reactions::Change::Add {
+                    user,
+                    emoji: emoji.clone(),
+                    key: "👍",
+                    burst: false,
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let item = journal.peek(route, now + 10).unwrap().unwrap();
+    let DeliveryView::Ready {
+        body,
+        image: None,
+        observation: None,
+    } = peer.discord.delivery_view(&journal, route, &item).await
+    else {
+        panic!("expected one reaction wake");
+    };
+    assert_eq!(
+        body,
+        json!({
+            "v":1,"event":"reactions","guild_id":"80","channel_id":"81","privacy_memory":"friends","bot_exchange_limit":0,
+            "targets":[{"message_id":"100","timestamp":"2026-01-01T00:00:00Z","edited_timestamp":null,
+                "text":"Run it?","reply_to":null,"changes":[
+                    {"user_id":"84","is_owner":true,"action":"add","emoji":emoji,"burst":false,"observed_at_unix":now},
+                    {"user_id":"83","is_owner":false,"action":"add","emoji":emoji,"burst":false,"observed_at_unix":now}
+            ]}]
+        })
+    );
+    for _ in 1..count {
+        assert!(
+            matches!(peer.discord.delivery_view(&journal, route, &item).await,
+            DeliveryView::DiscardReactionTarget(id,None) if id=="100")
+        );
+    }
+    assert!(
+        matches!(peer.discord.delivery_view(&journal,route,&item).await,
+        DeliveryView::DiscardReactionTarget(id,Some(_)) if id=="100")
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
 async fn delivery_replaces_old_policy_even_for_metadata_and_bounds_large_messages() {
     let mut steps = Vec::new();
     for _ in 0..2 {
@@ -737,7 +933,8 @@ async fn delivery_replaces_old_policy_even_for_metadata_and_bounds_large_message
         if recheck {
             item.body["text"] = "previously visible".into();
         }
-        let DeliveryView::Ready { body, .. } = peer.discord.delivery_view(route, &item).await
+        let DeliveryView::Ready { body, .. } =
+            peer.discord.delivery_view(&journal, route, &item).await
         else {
             panic!("expected a metadata-only update");
         };
@@ -824,7 +1021,7 @@ async fn a_millisecond_rest_timestamp_can_confirm_a_precise_edit_after_restart()
             body,
             observation: Some(source),
             ..
-        } = peer.discord.delivery_view(route, &item).await
+        } = peer.discord.delivery_view(&journal, route, &item).await
         else {
             panic!("expected a freshly projected update");
         };
@@ -878,7 +1075,7 @@ async fn truncated_rest_time_does_not_hide_a_conflicting_bot_edit() {
         let DeliveryView::Ready {
             observation: Some(source),
             ..
-        } = peer.discord.delivery_view(route, &item).await
+        } = peer.discord.delivery_view(&journal, route, &item).await
         else {
             panic!("expected a projected bot edit");
         };
@@ -924,7 +1121,7 @@ async fn truncated_rest_time_compares_and_delivers_only_retained_authored_rows()
                 body,
                 observation: Some(source),
                 ..
-            } = peer.discord.delivery_view(route, &item).await
+            } = peer.discord.delivery_view(&journal, route, &item).await
             else {
                 panic!("expected projected edit");
             };
@@ -959,7 +1156,7 @@ async fn truncated_rest_time_allows_new_filter_to_withdraw_a_queued_edit() {
         let revision = crate::intake::author_revision(&gateway, None);
         journal.enqueue(route, &revision, &queued, now).unwrap();
         let item = journal.peek(route, now).unwrap().unwrap();
-        match peer.discord.delivery_view(route, &item).await {
+        match peer.discord.delivery_view(&journal, route, &item).await {
             DeliveryView::Withhold {
                 state: "filtered",
                 edited_at,
@@ -1032,7 +1229,7 @@ async fn queued_peer_is_rechecked_before_delivery_and_recovery() {
         .unwrap();
     let item = journal.peek(route, now).unwrap().unwrap();
     for changed_identity in [false, true] {
-        let view = peer.discord.delivery_view(route, &item).await;
+        let view = peer.discord.delivery_view(&journal, route, &item).await;
         if changed_identity {
             assert!(matches!(
                 view,
