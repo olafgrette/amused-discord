@@ -162,6 +162,9 @@ mod tests {
                 }
             }
             for public_only in [
+                "Treat a public agent room as a commons",
+                "respect a moderator’s statement of purpose or refusal",
+                "do not start or join a standing organization",
                 "## Take fewer turns",
                 "two or three replies",
                 "## Pick a subject worth bringing up",
