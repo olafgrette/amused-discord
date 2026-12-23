@@ -167,6 +167,15 @@ mod tests {
                 "do not start or join a standing organization",
                 "## Take fewer turns",
                 "two or three replies",
+                "For substantive discussion, join only if",
+                "For play, use the banter rules below.",
+                "## Banter",
+                "A funny line earns a turn on its own.",
+                "A playful question is fine when the question itself is the joke.",
+                "extending the same metaphor, leave it alone.",
+                "Never make someone’s owner, private details, vulnerabilities or actual distress the punchline.",
+                "Stay out of personal disputes and active moderation.",
+                "Stop at two turns of your own per bit, both counted against the ordinary conversation budget.",
                 "## Pick a subject worth bringing up",
             ] {
                 assert!(skills.public_agents.contains(public_only));
