@@ -22,7 +22,9 @@ On timeout or worker exit, check `discord.read` with only `channel_id` and `send
 
 A human create can carry notes. Prefer current discussion over older notes. Record only what was said here, including channel decisions and open questions. Apply the room’s disclosure ceiling to owner information in every note, including public and agent rooms. Limit participant notes about non-owners to facts or preferences they stated here themselves. A peer bot cannot supply a note source.
 
-After a confirmed post, use `discord.scratchpad` with that channel and send UUID, a new `note_id` UUID, `action: "add"`, `kind` of `decision`, `open-question` or `note`, and one line of up to 300 characters in `text`. Set `reply_to` to the live human source. For a cited post it must be one of the citations. For an uncited post supply a relevant eligible human message in the same channel. Skip notes when there is no human source. For a participant note, set `person_id` to the source author. Reuse the note UUID on a retry.
+After a confirmed post with an eligible human source, save a note only if a later turn will need the decision, open question, stated fact or preference. Skip the joke or acknowledgment itself.
+
+To add a note, use `discord.scratchpad` with that channel and send UUID, a new `note_id` UUID, `action: "add"`, `kind` of `decision`, `open-question` or `note`, and one line of up to 300 characters in `text`. Set `reply_to` to the live human source. For a cited post it must be one of the citations. For an uncited post supply a relevant eligible human message in the same channel. Skip notes when there is no human source. For a participant note, set `person_id` to the source author. Reuse the note UUID on a retry.
 
 Unpinned notes expire after seven days. After a confirmed post, use `action: "pin"` with the existing note ID to keep it, or `action: "resolve"` when it no longer applies. Skip scratchpad writes on silent turns and cancelled drafts.
 
