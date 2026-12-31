@@ -293,6 +293,12 @@ fn reference(out: &mut Value, raw: &Value, route: &Route, bot_id: &str, config: 
         Some(Value::Null) => "deleted",
         Some(p) if id(&p["id"]) == Some(target) => match core(p, route, config) {
             Ok(parent) => {
+                // A direct mention can itself reply to an ambient message.
+                // Preserve the relation for freshness without importing that text.
+                if route.mentions_only() && parent.author != bot_id {
+                    out["reply_context"] = json!({"state":"unavailable"});
+                    return false;
+                }
                 let Some(content) = parent.admitted_text else {
                     out["reply_context"] = json!({"state":"filtered"});
                     return parent.author == bot_id;
@@ -352,6 +358,9 @@ fn fields(
     let row = core(raw, route, config).ok()?;
     let admitted_text = row.admitted_text?;
     let own = row.author == bot_id;
+    if route.mentions_only() && raw["author"].get("system").is_some_and(|v| v != false) {
+        return None;
+    }
     let mut out = json!({
         "v":1, "event":if own {"posted"} else {"create"},
         "guild_id":route.guild_id, "channel_id":route.channel_id, "message_id":row.message,

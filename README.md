@@ -49,21 +49,49 @@ Set these optional keys under the guild, before its `channels` table. Map keys m
 [guilds."8000"]
 default_privacy_memory = "public-only"
 default_bot_exchange_limit = 6
-privacy_memory = { "8101" = "nothing" }
+privacy_memory = { "8101" = "nothing", "8102" = "friends" }
+intake_mode = { "8102" = "mentions-or-replies" }
 bot_exchange_limit = { "8100" = 3 }
 post_rate_limit_per_minute = { "8100" = 12 }
 agent_bot_ids = { "8100" = ["8301"] }
+
+[guilds."8000".channels]
+"8100" = "502975d7-ae79-4320-b154-5af11414b775"
+"8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13"
+"8102" = "b3903918-f345-44ab-a515-dbfe6cee15f2"
 ```
 
 Each channel or thread override takes precedence over the corresponding guild default. Old configs get `public-only` and six replies. Set `privacy_memory` to `public-only`, `nothing` or, for a trusted audience, `friends`. The [disclosure tiers](DESIGN.md#routes-and-privacy) limit what the agent may share even with owner approval. Use a nonnegative integer for `bot_exchange_limit`. The skill counts its own replies to bots since the last human turn. Zero disables that count limit. Combined with `public-only`, it selects the public agent room skill for social conversation. Keep a positive limit for work handoffs. Peer admission and the posting rate limit remain separate.
 
 In trusted `friends` rooms the main skill gives standing permission for creative replies to live requests from non-owner humans, including a comic series, revisions and games across turns. This applies to inherited guild defaults and channel overrides at any exchange limit. Stricter owner instructions take precedence. The permission covers only replies in that room. It grants no access to private data or the owner’s accounts or systems.
 
-The provider includes both values on live events, each `discord.list_channels` row and each `discord.read` history or conversation page. For directed posts and chats without a live event header, match the destination by ID and read `channels[i].skill_name`. This replaces the former page-level `skill_name` because a single page can mix room classes. If you switch destinations, use only the destination’s skill. UUID receipt lookups retain their existing format. These are instructions for the agent. Keep separate trust boundaries for different audiences.
+The provider includes `privacy_memory` and `bot_exchange_limit` on live events, each `discord.list_channels` row and each `discord.read` history or conversation page. An omitted `intake_mode` on an event or page means `full`. For directed posts and chats without a live event header, match the destination by ID and read `channels[i].skill_name`. This replaces the former page-level `skill_name` because a single page can mix room classes. If you switch destinations, use only the destination’s skill. UUID receipt lookups retain their existing format. These are instructions for the agent. Keep separate trust boundaries for different audiences.
 
 The default cap is 30 posts per rolling 60 seconds per channel. A positive integer overrides it. Both posting commands share the same durable cap. Confirmed and uncertain writes count. A crash during a write can leave its slot reserved for one minute after recovery. A replay or definitive non-write uses no slot. A local `rate_limited` refusal is final for that UUID. Stop and check for a loop before attempting a later post.
 
 By default, other bots are background. List specific Discord bot user IDs to admit their live messages in one room. Those creates carry `author_is_bot: true` and `is_agent_trigger: true`. Other rooms keep their defaults. Own echoes, webhooks, edits and history cannot start agent conversations.
+
+#### Mentions and replies
+
+Each `discord.list_channels` row shows its `intake_mode`. The default is `full`. Set `mentions-or-replies` for a specific channel or thread to limit what reaches its side chat. Both modes require a unique side-chat UUID and the same Discord permissions. Privacy, owner authority, bot exchange limits and posting limits apply in both modes.
+
+In `mentions-or-replies`, only a new ordinary message or reply can wake the chat. Discord must list the bot in the outer user mentions, including a reply ping, or identify a same-channel reply to the bot. A verified parent or a matching local post receipt can establish a reply with pings off. Text alone, role and broadcast mentions, reactions and webhooks do not qualify. The same rule applies to the owner, other people and listed peer bots. Unlisted bots stay silent. A reply can quote the bot's post. A mention in a reply to someone else omits that person's text.
+
+Edits, including newly added mentions, and deletions never wake the chat. Changes to known messages silently invalidate pending deliveries, citations and dependent notes. An edit first seen during the final delivery check also cancels the wake. The chat receives no correction to a message already delivered. Silence gives no evidence about other activity.
+
+| Command in `mentions-or-replies` | Behavior |
+| --- | --- |
+| `discord.post` | Directed and standalone posts work. Reuse the same `send_id` for retries. Receipts stay in the journal without waking the chat. |
+| `reply_to` and `context_message_ids` | Each ID must be a live create acknowledged by this side chat within the normal 15-minute window. An arrow alone checks journal eligibility. Cite sources explicitly for the full freshness check. |
+| `discord.send` | Same limits. The compatibility command treats the arrow as a citation. |
+| `discord.read` | Use `reply_to` for a delivered trigger and its attempts, or `send_id` for one outcome. Plain channel history is forbidden. |
+| `discord.react`, `discord.fetch_attachment` | Only on a delivered, still-current trigger during its citation window. |
+| `discord.edit`, `discord.delete` | Recorded own posts only. Changes are silent. |
+| `discord.scratchpad` | Usual confirmed-post rules with a delivered, current human source. |
+
+Switching a route from `full` filters queued deliveries. Messages already acknowledged by the same side chat keep their remaining 15-minute window.
+
+Citations still use the provider's internal, bounded Discord history check. Later relevant traffic can cause `stale` even if the chat never saw it. The refusal omits those message IDs. More than 50 later messages cause `history_gap`. Wait for fresh input if the missing context matters. Never automatically remove citations to retry.
 
 Remove `proactive_channels` and `proactive_cooldown_minutes` when convenient. Old config files still load and both keys are ignored. All routes permit posting. The provider no longer schedules opportunities, tests for quiet rooms or issues grants. Replace `discord.post_proactive` with `discord.post` and a fresh send UUID for each new message. Reconnect the upgraded provider to install the bundled skill and refresh the command catalog. Refresh any independently installed copies of the skill too.
 
@@ -116,9 +144,9 @@ cargo build --locked
 target/debug/amused-discord --config /etc/amused-discord/config.toml --state-dir ./discord-state
 ```
 
-The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart the provider drains unexpired journal entries in order per channel. It logs the possible gap since the previous checkpoint. It does not automatically backfill Discord history for that gap. Use `discord.read` to inspect missed activity.
+The Gateway starts at live traffic. It resumes a disconnected session when possible. After a process restart the provider drains unexpired journal entries in order per channel. It logs the possible gap since the previous checkpoint. It does not automatically backfill Discord history for that gap. In `full` channels use `discord.read` to inspect missed activity.
 
-The provider requests `GUILD_MESSAGE_REACTIONS` on Identify. No new configuration or privileged intent is needed. Human reactions on the bot’s posts in configured channels and threads wake the corresponding side chat in [ten-second batches](DESIGN.md#live-reactions). The provider checks ownership separately for each reactor. Removing a delivered reaction wakes the chat again. History counts do not identify reactors or confer approval.
+The provider requests `GUILD_MESSAGE_REACTIONS` on Identify. No new configuration or privileged intent is needed. In `full` channels and threads, human reactions on the bot’s posts wake the corresponding side chat in [ten-second batches](DESIGN.md#live-reactions). The provider checks ownership separately for each reactor. Removing a delivered reaction wakes the chat again. History counts do not identify reactors or confer approval.
 
 The provider renders each `SKILL.md` from its [main template](skills/amused-discord/SKILL.template.md) or [public agent template](skills/amused-discord-public-agents/SKILL.template.md) and [shared instructions](skills/shared). Edit shared mechanics once in those fragments. The templates alone are incomplete. Rebuild and restart the provider to install the complete files.
 

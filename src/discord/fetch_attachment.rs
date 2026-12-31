@@ -1,4 +1,4 @@
-use super::{Discord, Failure, Route, cdn};
+use super::{Discord, Failure, Journal, Route, cdn};
 use crate::config::valid_id;
 use crate::media::MAX_SOURCE_BYTES;
 use crate::uploads::{MAX_ATTACHMENTS, verified_component_uploads};
@@ -20,6 +20,7 @@ struct FetchArgs<'a> {
 
 struct Fetch<'a> {
     discord: &'a Discord,
+    journal: Option<&'a Journal>,
     route: &'a Route,
     message: &'a str,
     deadline: Instant,
@@ -56,6 +57,7 @@ fn refused(reason: &'static str) -> Value {
 impl Discord {
     pub(super) async fn fetch_attachments(
         &self,
+        journal: Option<&Journal>,
         vm: Option<&dyn VmSource>,
         args: &Value,
         deadline: Instant,
@@ -73,7 +75,10 @@ impl Discord {
         let run = async {
             let fetch = Fetch {
                 discord: self,
-                route: self.route(args.channel_id).map_err(|err| err.reason())?,
+                journal,
+                route: self
+                    .message_route(journal, args.channel_id, args.message_id)
+                    .map_err(|err| err.reason())?,
                 message: args.message_id,
                 deadline,
             };
@@ -140,9 +145,8 @@ impl Fetch<'_> {
             if files.len() > MAX_ATTACHMENTS {
                 return Err(Failure::Unavailable);
             }
-            if super::project(&raw, self.route, None, &bot, &self.discord.config).is_none() {
-                return Err(Failure::Filtered);
-            }
+            self.discord
+                .check_message_access(self.journal, self.route, &raw, &bot)?;
             let components = verified_component_uploads(&raw, &self.route.guild_id, expired_url);
             let outer = std::mem::take(raw["attachments"].as_array_mut().unwrap());
             let mut uploads: Vec<_> = outer

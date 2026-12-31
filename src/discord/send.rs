@@ -217,8 +217,9 @@ impl Attempt<'_> {
         }
     }
 
-    fn changed(&self, sources: &[&str]) -> Value {
-        for source in sources {
+    fn changed(&self, draft: &Draft<'_>) -> Value {
+        let arrow = draft.parent.filter(|_| self.route.mentions_only());
+        for source in draft.context.iter().chain(arrow.iter()) {
             match self.journal.target_state(self.route, source, now_seconds()) {
                 Ok("active") => (),
                 Ok(state) => return refused(state),
@@ -482,6 +483,7 @@ impl Discord {
     ) -> SendResult<()> {
         let route = attempt.route;
         let sources = &draft.context;
+        access.require_write()?;
         let path = format!("/channels/{}/messages", route.channel_id);
         let url = format!("{}{path}", self.base);
         let mut payload = json!({
@@ -489,12 +491,20 @@ impl Discord {
             "allowed_mentions":{"parse":[]}, "flags":SUPPRESS_NOTIFICATIONS
         });
         if let Some(parent) = draft.parent {
+            if route.mentions_only() && !sources.contains(&parent) {
+                let state = attempt
+                    .journal
+                    .target_state(route, parent, now_seconds())
+                    .map_err(unavailable)?;
+                if state != "active" {
+                    return Err(refused(state));
+                }
+            }
             payload["message_reference"] = json!({"type":0, "channel_id":route.channel_id,
                 "message_id":parent, "fail_if_not_exists":true});
             payload["allowed_mentions"]["replied_user"] = false.into();
         }
         let staged = if let Some(source) = &draft.source {
-            access.require_write()?;
             let vm = vm.ok_or_else(|| Failure::Unavailable.response())?;
             let permit = FILE_STAGING
                 .acquire()
@@ -555,7 +565,7 @@ impl Discord {
                 .map_err(unavailable)?
             {
                 PostDispatch::Ready(expires_at) => expires_at,
-                PostDispatch::Changed => return Err(attempt.changed(sources)),
+                PostDispatch::Changed => return Err(attempt.changed(draft)),
                 PostDispatch::RateLimited => return Err(refused("rate_limited")),
             };
             let Some(raw) = attempt.post(request, deadline, expires_at).await? else {
@@ -772,7 +782,7 @@ impl Discord {
                 continue;
             }
             stale = true;
-            if project(row, route, None, bot, &self.config).is_some() {
+            if !route.mentions_only() && project(row, route, None, bot, &self.config).is_some() {
                 visible.push(id);
             }
         }

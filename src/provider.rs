@@ -52,14 +52,14 @@ fn catalog() -> ProviderDescription {
         "Maximum entries to inspect, 1 to 50. The default is 20. Follow the cursor even on an empty page.",
     );
     let mut channels = CommandSpec::new(
-        "List accessible channels and threads with privacy_memory and bot_exchange_limit. Use only the skill_name on the destination row for a directed post.",
+        "List accessible channels and threads with intake_mode, privacy_memory and bot_exchange_limit. Use only the skill_name on the destination row for a directed post.",
     );
     channels.optional = BTreeMap::from([
         ("cursor".into(), cursor.clone()),
         ("limit".into(), limit.clone()),
     ]);
     let mut read = CommandSpec::new(
-        "Read history or a reply_to conversation with channel policy, or recover one post by send_id.",
+        "Read history (full routes only) or a reply_to conversation with channel policy, or recover one post by send_id.",
     );
     read.required.insert("channel_id".into(), channel.clone());
     let parent = ParamSpec::new(
@@ -733,6 +733,7 @@ impl Bridge {
             .config
             .routes
             .values()
+            .filter(|r| !r.mentions_only())
             .map(|r| (r.channel_id.clone(), r.guild_id.clone()))
             .collect();
         let gateway = gateway(tx, control.clone());

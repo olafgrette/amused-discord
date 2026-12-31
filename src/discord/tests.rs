@@ -75,6 +75,7 @@ impl Peer {
             muse_skills_dir = "skills"
             [guilds."80"]
             privacy_memory = {"81" = "friends"}
+            intake_mode = {"84" = "mentions-or-replies"}
             bot_exchange_limit = {"81" = 0, "84" = 0}
             [guilds."80".channels]
             "81" = "502975d7-ae79-4320-b154-5af11414b781"
@@ -314,7 +315,7 @@ async fn lists_only_accessible_routes_and_filters_names() {
     let one = peer.call("discord.list_channels", json!({"limit":1})).await;
     assert_eq!(
         one,
-        json!({"channels":[{"channel_id":"81","skill_name":"amused-discord","privacy_memory":"friends","bot_exchange_limit":0}],
+        json!({"channels":[{"channel_id":"81","skill_name":"amused-discord","privacy_memory":"friends","bot_exchange_limit":0,"intake_mode":"full"}],
             "next_cursor":"channels:offset:1"})
     );
     let two = peer
@@ -326,7 +327,97 @@ async fn lists_only_accessible_routes_and_filters_names() {
     assert_eq!(
         two,
         json!({"channels":[{"channel_id":"84","name":"builds","skill_name":"amused-discord-public-agents",
-            "privacy_memory":"public-only","bot_exchange_limit":0}],"next_cursor":null})
+            "privacy_memory":"public-only","bot_exchange_limit":0,"intake_mode":"mentions-or-replies"}],"next_cursor":null})
+    );
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn direct_route_rechecks_address_and_revision_before_delivery_and_command_access() {
+    let mut raw = message("100", "<@42> question");
+    raw["channel_id"] = "84".into();
+    raw["timestamp"] = "2099-01-01T00:00:00Z".into();
+    raw["mentions"] = json!([{"id":"42"}]);
+    let mut no_mention = raw.clone();
+    no_mention["mentions"] = json!([]);
+    let mut edited = raw.clone();
+    edited["content"] = "<@42> changed".into();
+    let mut steps = Vec::new();
+    for response in [no_mention, edited.clone(), raw.clone()] {
+        steps.extend([
+            app(),
+            channel("84", "80", "games"),
+            perms("84", HISTORY | (1 << 11) | (1 << 15)),
+            http("GET /channels/84/messages/100", 200, response),
+        ]);
+    }
+    let peer = Peer::new(steps).await;
+    let discord = &peer.discord;
+    let route = discord.route("84").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&dir.path().join("state")).unwrap();
+    let now = now_seconds();
+    let body = project(&raw, route, None, "42", &discord.config).unwrap();
+    journal
+        .enqueue(
+            route,
+            &crate::intake::author_revision(&raw, None),
+            &body,
+            now,
+        )
+        .unwrap();
+    let item = journal.peek(route, now).unwrap().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            discord.delivery_view(&journal, route, &item).await,
+            DeliveryView::Withhold { .. }
+        ));
+    }
+    assert!(matches!(
+        discord.delivery_view(&journal, route, &item).await,
+        DeliveryView::Ready { .. }
+    ));
+    assert!(journal.claim_item(route, &item, now).unwrap());
+    journal.accept(item.id, "ack", now).unwrap();
+    for (id, emoji) in [("bad", "👍"), ("101", "invalid")] {
+        let args = json!({"channel_id":"84","message_id":id,"emoji":emoji});
+        assert_eq!(
+            discord
+                .invoke_with_journal(
+                    Some(&journal),
+                    "discord.react",
+                    &args,
+                    Duration::from_secs(2)
+                )
+                .await,
+            Failure::Invalid.response()
+        );
+    }
+    for (command, args) in [
+        (
+            "discord.react",
+            json!({"channel_id":"84","message_id":"101","emoji":"👍"}),
+        ),
+        (
+            "discord.fetch_attachment",
+            json!({"channel_id":"84","message_id":"101"}),
+        ),
+    ] {
+        let outcome = discord
+            .invoke_with_journal(Some(&journal), command, &args, Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome, Failure::Forbidden.response());
+    }
+    assert!(discord.message_route(Some(&journal), "84", "100").is_ok());
+    assert!(
+        discord
+            .check_message_access(Some(&journal), route, &raw, "42")
+            .is_ok()
+    );
+    assert!(
+        discord
+            .check_message_access(Some(&journal), route, &edited, "42")
+            .is_err()
     );
     peer.finish().await;
 }
@@ -335,9 +426,9 @@ async fn lists_only_accessible_routes_and_filters_names() {
 async fn mixed_channel_skills_count_toward_the_page_budget() {
     let expected = json!({"channels":[
         {"channel_id":"83","name":"builds","skill_name":"amused-discord",
-            "privacy_memory":"public-only","bot_exchange_limit":6},
+            "privacy_memory":"public-only","bot_exchange_limit":6,"intake_mode":"full"},
         {"channel_id":"84","name":"","skill_name":"amused-discord-public-agents",
-            "privacy_memory":"public-only","bot_exchange_limit":0}
+            "privacy_memory":"public-only","bot_exchange_limit":0,"intake_mode":"mentions-or-replies"}
     ], "next_cursor":null});
     let name = "x".repeat(PAGE_BYTES - ascii_json_len(&expected));
     let overflow = format!("{name}x");
@@ -417,7 +508,7 @@ async fn channel_list_continues_after_an_empty_page_and_a_stalled_route() {
     assert_eq!(
         third,
         json!({"channels":[{"channel_id":"83","name":"ok","skill_name":"amused-discord","privacy_memory":"public-only",
-            "bot_exchange_limit":6}], "next_cursor":null})
+            "bot_exchange_limit":6,"intake_mode":"full"}], "next_cursor":null})
     );
     peer.finish().await;
 }

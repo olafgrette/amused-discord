@@ -194,6 +194,7 @@ async fn stream_component(
     raw["components"] = json!([{"type":12,"items":[{"media":media(&file)}]}]);
     let fetch = Fetch {
         discord: &f.discord,
+        journal: None,
         route: f.discord.route("81").unwrap(),
         message: "82",
         deadline: Instant::now() + Duration::from_secs(4),

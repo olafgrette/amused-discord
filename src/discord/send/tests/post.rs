@@ -123,6 +123,73 @@ async fn standalone_payload_replay_and_route_scope() {
 }
 
 #[tokio::test]
+async fn mentions_only_keeps_receipts_and_the_rolling_limit_without_echoes() {
+    let f = Fixture::with_settings(
+        tempfile::tempdir().unwrap(),
+        "intake_mode = {'81'='mentions-or-replies'}\npost_rate_limit_per_minute = {'81'=1}",
+    )
+    .await;
+    f.responses([Some((200, mine()))]);
+    let receipt = f.post(&args()).await;
+    assert_eq!(receipt["state"], "posted");
+    assert_eq!(f.post(&args()).await, receipt);
+    let mut next = args();
+    next["send_id"] = Uuid::from_u128(2).to_string().into();
+    assert_eq!(f.post(&next).await, refused("rate_limited"));
+    assert_eq!(f.state.lock().unwrap().posts.len(), 1);
+    assert!(f.journal.peek(f.route(), now_seconds()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mentions_only_checks_delivery_and_omits_ambient_ids_on_stale_refusals() {
+    let f = Fixture::with_settings(
+        tempfile::tempdir().unwrap(),
+        "intake_mode = {'81'='mentions-or-replies'}",
+    )
+    .await;
+    let now = now_seconds();
+    f.state.lock().unwrap().parent["mentions"] = json!([{"id":"42"}]);
+    f.admit(now);
+    let mut arrow = super::args();
+    assert_eq!(f.post(&arrow).await, refused("unavailable"));
+    let item = f.journal.peek(f.route(), now).unwrap().unwrap();
+    assert!(f.journal.claim_item(f.route(), &item, now).unwrap());
+    f.journal.accept(item.id, "ack", now).unwrap();
+    arrow["send_id"] = Uuid::from_u128(2).to_string().into();
+    f.state.lock().unwrap().later = json!([message("105", "84", "ambient")]);
+    assert_eq!(f.call(&arrow).await, refused("stale"));
+    f.state.lock().unwrap().later = json!([]);
+    arrow["send_id"] = Uuid::from_u128(3).to_string().into();
+    assert_eq!(f.call(&arrow).await["state"], "posted");
+    assert!(f.journal.peek(f.route(), now).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mentions_only_reports_a_deleted_arrow_instead_of_retrying_after_429() {
+    let f = Fixture::with_settings(
+        tempfile::tempdir().unwrap(),
+        "intake_mode = {'81'='mentions-or-replies'}",
+    )
+    .await;
+    let now = now_seconds();
+    f.state.lock().unwrap().parent["mentions"] = json!([{"id":"42"}]);
+    f.admit(now);
+    let item = f.journal.peek(f.route(), now).unwrap().unwrap();
+    assert!(f.journal.claim_item(f.route(), &item, now).unwrap());
+    f.journal.accept(item.id, "ack", now).unwrap();
+    f.responses([Some((429, json!({"retry_after":0})))]);
+    let (seen, release) = f.gate("/channels/81/messages");
+    let sender = f.spawn_post(super::args());
+    seen.await.unwrap();
+    f.journal
+        .note_unseen_delete(f.route(), PARENT, now)
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(sender.await.unwrap(), refused("deleted"));
+    assert_eq!(f.state.lock().unwrap().posts.len(), 1);
+}
+
+#[tokio::test]
 async fn directed_reply_without_citations_uses_only_the_discord_reference() {
     let f = Fixture::new().await;
     let request = super::args();

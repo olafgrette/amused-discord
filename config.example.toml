@@ -14,8 +14,11 @@ default_privacy_memory = "public-only"
 # Zero removes the reply count limit. With public-only it also selects the public agent skill.
 default_bot_exchange_limit = 6
 # Each override applies to one routed channel.
-privacy_memory = { "8101" = "nothing" }
+privacy_memory = { "8101" = "nothing", "8102" = "friends" }
 bot_exchange_limit = { "8100" = 3 }
+# Intake defaults to "full". In this friends channel, deliver only mentions
+# of the bot or replies to it. The channel still needs its own side-chat UUID.
+intake_mode = { "8102" = "mentions-or-replies" }
 # Each channel allows 30 posts per rolling minute by default.
 # post_rate_limit_per_minute = { "8100" = 2 }
 # Peer bots can trigger replies only in channels that list their Discord user ID.
@@ -24,3 +27,4 @@ bot_exchange_limit = { "8100" = 3 }
 [guilds."8000".channels]
 "8100" = "502975d7-ae79-4320-b154-5af11414b775"
 "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13" # separately allowed thread
+"8102" = "b3903918-f345-44ab-a515-dbfe6cee15f2"

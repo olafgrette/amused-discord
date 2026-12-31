@@ -221,6 +221,30 @@ struct Intake<'a> {
     now: i64,
 }
 
+/// Apply the same test to a Gateway create and the current REST projection.
+/// A reply with no embedded parent can still identify one of our recorded posts.
+pub(crate) fn direct_trigger(
+    journal: &Journal,
+    route: &Route,
+    bot_id: &str,
+    raw: &Value,
+    body: &mut Value,
+) -> Result<bool> {
+    if body["event"] != "create"
+        || !(body["author_is_bot"] == false || body["is_agent_trigger"] == true)
+    {
+        return Ok(false);
+    }
+    if body["is_direct_address"] != true
+        && raw["referenced_message"].is_null()
+        && let Some(parent) = body["reply_to"].as_str()
+        && journal.post_author(route, parent)?.as_deref() == Some(bot_id)
+    {
+        body["is_direct_address"] = true.into();
+    }
+    Ok(body["is_direct_address"] == true)
+}
+
 impl Intake<'_> {
     fn reaction(&self, kind: &str, raw: &Value) -> Result<()> {
         let Some(message) = id(&raw["message_id"]) else {
@@ -393,6 +417,12 @@ impl Intake<'_> {
         if !update && body["event"] == "posted" {
             return self.record_post(raw, &body);
         }
+        if !update
+            && self.route.mentions_only()
+            && !direct_trigger(self.journal, self.route, self.bot_id, raw, &mut body)?
+        {
+            return Ok(());
+        }
         let revision =
             author_revision_in_guild(raw, body["reply_to"].as_str(), Some(&self.route.guild_id));
         if update {
@@ -441,6 +471,21 @@ impl Intake<'_> {
     async fn edit(&self, patch: &Value, message_id: &str) -> Result<()> {
         if !possible_edit(patch) {
             return Ok(());
+        }
+        // An authorless edit can race the POST receipt. Keep a silent
+        // invalidation without fetching the contents of an unseen message.
+        if self.route.mentions_only()
+            && id(&patch["author"]["id"]) != Some(self.bot_id)
+            && self
+                .journal
+                .admitted_author(self.route, message_id)?
+                .is_none()
+        {
+            if id(&patch["author"]["id"]).is_none() {
+                return self.invalidate(message_id, None, patch, "unavailable");
+            }
+            // Pinned notes can outlive the original envelope.
+            return self.withdraw_notes(patch, message_id);
         }
         if complete_update(patch) {
             return self.message(patch, message_id, true);
@@ -503,7 +548,9 @@ pub async fn run(
             continue;
         }
         if dispatch.kind.starts_with("MESSAGE_REACTION_") {
-            intake.reaction(&dispatch.kind, raw)?;
+            if !route.mentions_only() {
+                intake.reaction(&dispatch.kind, raw)?;
+            }
             continue;
         }
         if dispatch.kind == "MESSAGE_DELETE_BULK" {

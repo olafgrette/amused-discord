@@ -215,7 +215,7 @@ impl Discord {
         // Write handlers own the deadline so cancellation cannot erase the
         // distinction between a definite refusal and an ambiguous write.
         if command == "discord.fetch_attachment" {
-            return self.fetch_attachments(vm, args, deadline).await;
+            return self.fetch_attachments(journal, vm, args, deadline).await;
         }
         if matches!(
             command,
@@ -270,6 +270,7 @@ impl Discord {
                 }
                 "discord.react" => {
                     self.react(
+                        journal,
                         ReactArgs::deserialize(args).map_err(|_| Failure::Invalid)?,
                         deadline,
                         &mut possible_write,
@@ -447,6 +448,19 @@ impl Discord {
                     Some(&route.guild_id),
                 )
             });
+            // Do not turn an edit seen only on REST into a fresh wake. An
+            // unchanged create must still address the current bot and pass
+            // the current peer policy, even if it queued in full mode.
+            if route.mentions_only()
+                && (!item.matches_revision(&revision)
+                    || !crate::intake::direct_trigger(journal, route, &bot, &raw, &mut body)
+                        .map_err(|_| Failure::Unavailable)?)
+            {
+                return Ok(DeliveryView::Withhold {
+                    state: "unavailable",
+                    edited_at,
+                });
+            }
             Ok(DeliveryView::Ready {
                 body: self.finish_delivery(route, body)?,
                 observation: Some(SourceRevision {
@@ -614,6 +628,7 @@ impl Discord {
             "skill_name": self.config.room_skill_name(&route.channel_id),
         });
         self.config.stamp_policy(&route.channel_id, &mut row);
+        row["intake_mode"] = json!(route.intake_mode);
         if let Some(name) = channel["name"]
             .as_str()
             .and_then(|s| self.config.inbound_text(s))
@@ -677,6 +692,9 @@ impl Discord {
 
     async fn read(&self, args: ReadArgs<'_>, deadline: Instant) -> Result<Value> {
         let route = self.route(args.channel_id)?;
+        if route.mentions_only() {
+            return Err(Failure::Forbidden);
+        }
         let limit = page_limit(args.limit)?;
         let prefix = format!("history:{}:{}:", route.guild_id, route.channel_id);
         let before = position(args.cursor, &prefix)?;
@@ -743,16 +761,68 @@ impl Discord {
         Ok(page)
     }
 
+    // Reject guessed IDs before a reaction or attachment lookup can fetch
+    // an ambient message. Recheck the actual revision after the GET.
+    fn message_route(
+        &self,
+        journal: Option<&Journal>,
+        channel: &str,
+        message: &str,
+    ) -> Result<&Route> {
+        let route = self.route(channel)?;
+        if route.mentions_only()
+            && journal
+                .ok_or(Failure::Unavailable)?
+                .target_state(route, message, now_seconds())
+                .map_err(|_| Failure::Unavailable)?
+                != "active"
+        {
+            return Err(Failure::Forbidden);
+        }
+        Ok(route)
+    }
+
+    fn check_message_access(
+        &self,
+        journal: Option<&Journal>,
+        route: &Route,
+        raw: &Value,
+        bot: &str,
+    ) -> Result<()> {
+        let body = project(raw, route, None, bot, &self.config).ok_or(Failure::Filtered)?;
+        if route.mentions_only() {
+            let revision = crate::intake::author_revision_in_guild(
+                raw,
+                body["reply_to"].as_str(),
+                Some(&route.guild_id),
+            );
+            if !journal
+                .ok_or(Failure::Unavailable)?
+                .target_matches(
+                    route,
+                    raw["id"].as_str().ok_or(Failure::Invalid)?,
+                    &revision,
+                    now_seconds(),
+                )
+                .map_err(|_| Failure::Unavailable)?
+            {
+                return Err(Failure::Forbidden);
+            }
+        }
+        Ok(())
+    }
+
     async fn react(
         &self,
+        journal: Option<&Journal>,
         args: ReactArgs<'_>,
         deadline: Instant,
         possible_write: &mut bool,
     ) -> Result<Value> {
-        let route = self.route(args.channel_id)?;
         if !valid_id(args.message_id) || !valid_emoji(args.emoji) {
             return Err(Failure::Invalid);
         }
+        let route = self.message_route(journal, args.channel_id, args.message_id)?;
         if !self.config.outgoing_allowed(args.emoji) {
             return Err(Failure::Filtered);
         }
@@ -765,18 +835,13 @@ impl Discord {
         let receipt = || json!({"state":"reacted", "channel_id":args.channel_id, "message_id":args.message_id, "emoji":args.emoji});
         loop {
             let bot = self.bot_with_content_access(deadline).await?;
-            let channel = self.channel(route, deadline).await?;
+            self.channel(route, deadline).await?;
             // GET of a specific message enforces VIEW_CHANNEL and READ_MESSAGE_HISTORY.
             let raw = self.get(&target, deadline).await?;
             if raw["id"] != args.message_id || raw["channel_id"] != args.channel_id {
                 return Err(Failure::Forbidden);
             }
-            let name = channel["name"]
-                .as_str()
-                .and_then(|s| self.config.inbound_text(s));
-            if project(&raw, route, name.as_deref(), &bot, &self.config).is_none() {
-                return Err(Failure::Filtered);
-            }
+            self.check_message_access(journal, route, &raw, &bot)?;
             if *possible_write && has_own_reaction(&raw, args.emoji) {
                 return Ok(receipt());
             }

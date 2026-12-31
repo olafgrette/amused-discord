@@ -276,6 +276,9 @@ class DiscordPeer:
             elif path.endswith("/reactions/%F0%9F%91%8D") and method == "GET":
                 assert query == {"type": ["0"], "after": ["8299"], "limit": ["1"]}
                 body = [{"id": "8300"}]
+            elif path.endswith("/reactions/%F0%9F%91%8D/@me") and method == "PUT":
+                assert (channel, path.split("/")[-4]) in self.messages
+                status = 204
             elif path.startswith(f"/channels/{channel}/messages/"):
                 key = (channel, path.split("/")[-1])
                 if hook := self.before_fetch.pop(key, None):
@@ -375,6 +378,12 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reactions_to_own_posts(self):
         await self.run_fixture(case="reactions", guild_options='privacy_memory = {"8100" = "friends"}\n')
+
+    async def test_mentions_or_replies(self):
+        await self.run_fixture(case="mentions_or_replies", guild_options=(
+            'intake_mode = {"8100" = "mentions-or-replies"}\n'
+            'privacy_memory = {"8100" = "friends"}\n'
+        ))
 
     async def test_custom_skill_on_broker_reconnect(self):
         for name in (None, "amused-discord-testing", "123", "on", "a" * 64):
@@ -873,6 +882,10 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 return
             if case == "post":
                 await self.exercise_post(process, broker, peer, chats, invoke, vm_files, vm_reads, root)
+                return
+            if case == "mentions_or_replies":
+                async with process() as (ws, _), broker(wait_for_gate=False):
+                    await self.exercise_mentions_or_replies(ws, peer, chats, message, reply, attachment, invoke, root)
                 return
             if case in ("post_mp4", "post_utf8"):
                 async with process() as (ws, _), broker(wait_for_gate=False):
@@ -1920,6 +1933,80 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(vm_reads[first_read:], [path])
                 self.assertEqual(peer.requests.count(post_route), count)
                 self.assertEqual(len(peer.uploads), count)
+
+    async def exercise_mentions_or_replies(self, ws, peer, chats, message, reply, attachment, invoke, root):
+        mode = "mentions-or-replies"
+        rows = {row["channel_id"]: row for row in (await invoke("list_channels"))["channels"]}
+        self.assertEqual((rows["8100"]["intake_mode"], rows["8101"]["intake_mode"]), (mode, "full"))
+        self.assert_policy(rows["8100"], "friends", 6)
+
+        async def direct(raw, parent=None):
+            await peer.create(ws, raw)
+            event = await asyncio.wait_for(chats.get(), 6)
+            self.assertEqual((event["event"], event["channel_id"], event["message_id"], event["reply_to"]),
+                             ("create", "8100", raw["id"], parent))
+            self.assertEqual(event["text"], raw["content"])
+            self.assertIs(event["is_direct_address"], True)
+            self.assertEqual(event["intake_mode"], mode)
+            self.assert_policy(event, "friends", 6)
+
+        ordinary = dict(message(720, "8100", "Team update"), mentions=[])
+        await peer.create(ws, ordinary)
+        lookup = dict(channel_id="8100", send_id=str(UUID(int=720)))
+        draft = dict(lookup, text="Build ready.")
+        posted = await invoke("post", **draft)
+        self.assertEqual(posted["state"], "posted", posted)
+        own = peer.posts[-1]
+        self.assertEqual((posted["message_id"], own["type"]), (own["id"], 0))
+        await peer.create(ws, own)
+        self.assertEqual(await invoke("post", **draft), posted)
+        self.assertEqual(await invoke("read", **lookup), posted | lookup)
+        self.assertEqual(len(peer.posts), 1)
+        self.assertEqual(await invoke("read", channel_id="8100"), {"state": "refused", "reason": "forbidden"})
+        await peer.gateway_event(ws, "MESSAGE_REACTION_ADD", dict(
+            channel_id="8100", guild_id="8000", message_id=own["id"], message_author_id=peer.bot_id,
+            emoji={"id": None, "name": "👍"}, user_id="8300", member={"user": {"id": "8300"}}))
+
+        # The reply fences the mention's acknowledgement on the same channel FIFO.
+        unconfirmed = message(722, "8100", "lost receipt")
+        await direct(unconfirmed)
+        upload = attachment("8501", "status.txt", "text/plain", b"Ready")
+        mention = dict(message(723, "8100", "<@42> Status?"), author={"id": "8301"}, attachments=[upload])
+        await direct(mention)
+        response = dict(reply(724, own), mentions=[])
+        await direct(response, own["id"])
+        target = dict(channel_id="8100", message_id=mention["id"])
+        self.assertEqual((await invoke("react", emoji="👍", **target))["state"], "reacted")
+        fetched = await invoke("fetch_attachment", attachment_id=upload["id"], **target)
+        self.assertEqual(fetched["state"], "fetched", fetched)
+        self.assertEqual((root / "vm" / fetched["vm_path"]).read_bytes(), b"Ready")
+        for index, source in enumerate((ordinary, unconfirmed)):
+            denied = await invoke("post", channel_id="8100", send_id=str(UUID(int=730 + index)),
+                                  context_message_ids=[source["id"]], text="No authority.")
+            self.assertEqual(denied, {"state": "refused", "reason": "unavailable"})
+        cited = await invoke("post", channel_id="8100", send_id=str(UUID(int=732)),
+                             context_message_ids=[mention["id"]], text="All checks passed.")
+        self.assertEqual(cited["state"], "posted", cited)
+        self.assertEqual(len(peer.posts), 2)
+        page = await invoke("read", channel_id="8100", reply_to=mention["id"])
+        self.assert_policy(page, "friends", 6)
+        self.assertEqual((page["trigger"]["state"], page["trigger"]["message_id"]), ("active", mention["id"]))
+        self.assertEqual([row["message_id"] for row in page["entries"]], [cited["message_id"]])
+        recorded = dict(channel_id="8100", message_id=cited["message_id"])
+        self.assertEqual((await invoke("edit", text="Corrected.", **recorded))["state"], "edited")
+        self.assertEqual((await invoke("delete", **recorded))["state"], "deleted")
+
+        for source in (ordinary, response):
+            edit = dict(source, content="<@42> Revised question", mentions=mention["mentions"],
+                        edited_timestamp=datetime.now(timezone.utc).isoformat(), pinned=False,
+                        mention_everyone=False, mention_roles=[], attachments=[], embeds=[])
+            await peer.dispatch(ws, "MESSAGE_UPDATE", edit)
+        await peer.dispatch(ws, "MESSAGE_DELETE", dict(id=mention["id"], channel_id="8100", guild_id="8000"))
+        await direct(message(726, "8100", "<@42> Next build?"))
+        self.assertTrue(chats.empty())
+        # Reactions batch outside the FIFO until due. Verify none were scheduled.
+        with closing(sqlite3.connect(root / "state/journal.sqlite3")) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM reaction_state").fetchone())
 
     async def exercise_peers(self, ws, peer, chats, message, invoke):
         policies = {"8100": ("friends", 0), "8101": ("nothing", 3)}

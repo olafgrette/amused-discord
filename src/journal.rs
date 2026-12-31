@@ -563,7 +563,10 @@ impl Journal {
         }
         let encoded = serde_json::to_string(&*outgoing)?;
         ensure!(encoded.len() <= 64 * 1024, "envelope exceeds size limit");
-        let live = expires > now;
+        // Keep the observations that invalidate drafts, notes and receipts
+        // without putting passive events on the side chat's delivery queue.
+        let silent = route.mentions_only() && event != "create";
+        let live = !silent && expires > now;
         // An invalidation after another observation has a new basis. A
         // strictly newer author edit can also restore an earlier projection.
         let basis = last.map_or(0, |(id, ..)| id);
@@ -574,7 +577,7 @@ impl Journal {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT (guild_id, channel_id, message_id, event, revision_hash, basis_id) DO NOTHING",
                 params![route.guild_id, route.channel_id, session, message, delivery_event, &revision_hash[..],
-                    author, now, expires, if live { "pending" } else { "expired" },
+                    author, now, expires, if silent { "discarded" } else if live { "pending" } else { "expired" },
                     live.then_some(encoded), (!live).then_some(now), retry_at, body_bearing, basis, retry_delay],
             )?;
         if inserted == 0 {
@@ -628,6 +631,9 @@ impl Journal {
                     params![route.guild_id, route.channel_id, message, id, now, expected_id],
                 )?;
         }
+        if silent {
+            return Ok(None);
+        }
         if !live {
             return Ok(Some(("expired", id)));
         }
@@ -636,21 +642,26 @@ impl Journal {
 
     pub fn peek(&self, route: &Route, now: i64) -> Result<Option<Item>> {
         self.transaction(now, |tx| {
-            reactions::queue_due(tx, route, now)?;
-            let Some(id) = ready_head(tx, route, now)? else {
-                return Ok(None);
-            };
-            let (body, revision_hash, body_bearing): (String, [u8; 32], bool) = tx.query_row(
-                "SELECT body, revision_hash, body_bearing FROM envelopes WHERE id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            Ok(Some(Item {
-                id,
-                body: serde_json::from_str(&body)?,
-                revision_hash,
-                body_bearing,
-            }))
+            if !route.mentions_only() {
+                reactions::queue_due(tx, route, now)?;
+            }
+            while let Some(id) = ready_head(tx, route, now)? {
+                let (encoded, revision_hash, body_bearing, original): (String, [u8; 32], bool, bool) = tx.query_row(
+                    "SELECT body, revision_hash, body_bearing, event='create' AND basis_id=0 FROM envelopes WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                let body: Value = serde_json::from_str(&encoded)?;
+                // A queue can outlive full intake. An edit promoted to a
+                // pending create still has the previous observation as its basis.
+                if route.mentions_only() && (!original || body["is_direct_address"] != true) {
+                    tx.execute("UPDATE envelopes SET state='discarded',body=NULL,settled_at=?2 WHERE id=?1",
+                        params![id, now])?;
+                    continue;
+                }
+                return Ok(Some(Item { id, body, revision_hash, body_bearing }));
+            }
+            Ok(None)
         })
     }
 
@@ -1031,7 +1042,7 @@ fn pending_trigger_create(
     route: &Route,
     update: &Value,
 ) -> Result<Option<(i64, i64, i64)>> {
-    if update["event"] != "update" || !trigger_message(update) {
+    if route.mentions_only() || update["event"] != "update" || !trigger_message(update) {
         return Ok(None);
     }
     let prior: Option<(String, i64, i64, i64)> = tx

@@ -13,6 +13,7 @@ fn test_route() -> Route {
         guild_id: "10".into(),
         channel_id: "20".into(),
         session_id: Uuid::from_u128(1),
+        intake_mode: Default::default(),
     }
 }
 
@@ -36,6 +37,29 @@ fn admit(j: &Journal, r: &Route) {
 
 fn revisions() -> Vec<(&'static str, String)> {
     vec![("30", "rev30".into()), ("31", "rev31".into())]
+}
+
+#[test]
+fn mentions_only_rechecks_an_uncited_arrow_at_dispatch() {
+    let (_dir, j, mut route) = setup();
+    route.intake_mode = crate::config::IntakeMode::MentionsOrReplies;
+    let mut source = human(&route, "30", "41");
+    source["is_direct_address"] = true.into();
+    j.enqueue(&route, "before", &source, NOW).unwrap();
+    let item = j.peek(&route, NOW).unwrap().unwrap();
+    assert!(j.claim_item(&route, &item, NOW).unwrap());
+    j.accept(item.id, "ack", NOW).unwrap();
+    j.reserve_context_send(&route, Some("30"), &[], FIRST, "arrow", NOW)
+        .unwrap();
+    let dispatch = || {
+        j.dispatch_post(&route, FIRST, &[], None, 1, || micros(NOW))
+            .unwrap()
+    };
+    assert_eq!(dispatch(), PostDispatch::Ready(Some(NOW + LIFETIME)));
+    assert!(j.post_rejected(&route, FIRST, NOW).unwrap());
+    source["event"] = "update".into();
+    j.enqueue(&route, "after", &source, NOW).unwrap();
+    assert_eq!(dispatch(), PostDispatch::Changed);
 }
 
 fn room_post(route: &Route, id: &str) -> Value {

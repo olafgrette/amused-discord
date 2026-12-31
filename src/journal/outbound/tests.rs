@@ -18,6 +18,7 @@ fn setup() -> (TempDir, Journal, Route) {
             guild_id: "10".into(),
             channel_id: "20".into(),
             session_id: Uuid::from_u128(1),
+            intake_mode: Default::default(),
         },
     )
 }

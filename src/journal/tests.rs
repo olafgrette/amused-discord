@@ -255,6 +255,7 @@ fn route(channel: &str, session: u128) -> Route {
         guild_id: "8000".into(),
         channel_id: channel.into(),
         session_id: Uuid::from_u128(session),
+        intake_mode: Default::default(),
     }
 }
 

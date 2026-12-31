@@ -65,6 +65,8 @@ Replace the placeholder with the Discord bot token used for Gateway and REST aut
 
 Require an exact guild and channel match against Discord metadata. A guild entry grants access only to its listed IDs. A parent channel grants no access to its threads.
 
+The optional guild map `intake_mode` selects `full` (default) or `mentions-or-replies` per routed ID. The delivery and history rules below describe full intake. In [mentions and replies mode](README.md#mentions-and-replies) the same side chat receives only direct human and admitted peer creates. Check the address at intake and again before delivery. A scoped receipt can establish the parent author when Discord omits the referenced message. Omit excerpts of other authors’ posts. Record own receipts and invalidate changed sources silently. Never promote an edit to a create in this mode. Require an acknowledged delivery for live targets. Allow targeted recovery and the internal citation freshness scan, and refuse general history.
+
 Resolve each field independently. A channel or thread override takes precedence over the guild default, then the built-in fallback. A thread does not inherit its parent’s overrides. Reject keys outside the guild’s routes, tiers other than `public-only`, `friends` or `nothing`, and limits outside the unsigned 32-bit integer range. An existing configuration without these fields gives every route `public-only` and `6`. Zero disables the numerical exchange cap. Together with `public-only`, it selects the public agent room skill. Use a positive limit for work handoffs. Peer admission, posting rate limits and owner authority are independent of both fields.
 
 ## Skill for the channel side chat

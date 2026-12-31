@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use serde::Deserialize;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
@@ -37,6 +37,21 @@ pub struct Route {
     pub guild_id: String,
     pub channel_id: String,
     pub session_id: Uuid,
+    pub intake_mode: IntakeMode,
+}
+
+impl Route {
+    pub(crate) fn mentions_only(&self) -> bool {
+        self.intake_mode == IntakeMode::MentionsOrReplies
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntakeMode {
+    #[default]
+    Full,
+    MentionsOrReplies,
 }
 
 struct ChannelPolicy {
@@ -86,6 +101,8 @@ struct Guild {
     privacy_memory: BTreeMap<String, String>,
     #[serde(default)]
     bot_exchange_limit: BTreeMap<String, u32>,
+    #[serde(default)]
+    intake_mode: BTreeMap<String, String>,
     #[serde(default)]
     post_rate_limit_per_minute: BTreeMap<String, NonZeroU32>,
     #[serde(default)]
@@ -218,6 +235,11 @@ impl Config {
                 };
                 channel_policies.insert(channel_id.clone(), policy);
                 let route = Route {
+                    intake_mode: match guild.intake_mode.remove(&channel_id).as_deref() {
+                        None | Some("full") => IntakeMode::Full,
+                        Some("mentions-or-replies") => IntakeMode::MentionsOrReplies,
+                        Some(_) => bail!("invalid intake_mode"),
+                    },
                     guild_id: guild_id.clone(),
                     channel_id: channel_id.clone(),
                     session_id,
@@ -228,7 +250,9 @@ impl Config {
                 );
             }
             ensure!(
-                guild.privacy_memory.is_empty() && guild.bot_exchange_limit.is_empty(),
+                guild.privacy_memory.is_empty()
+                    && guild.bot_exchange_limit.is_empty()
+                    && guild.intake_mode.is_empty(),
                 "channel policy has no channel route in this guild"
             );
         }
@@ -301,6 +325,14 @@ impl Config {
         let policy = &self.channel_policies[channel_id];
         body["privacy_memory"] = policy.privacy_memory.as_str().into();
         body["bot_exchange_limit"] = policy.bot_exchange_limit.into();
+        match self.routes[channel_id].intake_mode {
+            IntakeMode::Full => {
+                body.as_object_mut()
+                    .expect("policy target is an object")
+                    .remove("intake_mode");
+            }
+            mode => body["intake_mode"] = serde_json::json!(mode),
+        }
     }
 
     pub(crate) fn allows_agent_bot(&self, channel_id: &str, author_id: &str) -> bool {
@@ -638,10 +670,32 @@ muse_skills_dir = "workspace/custom-skills"
     fn policy_defaults_are_independent_and_compatible_with_old_configs() {
         let old = load(BASE, Some(TOKEN)).unwrap();
         assert_policy(&old, "8100", "public-only", 6);
+        assert!(!old.routes["8100"].mentions_only());
         let privacy = configure_guild("default_privacy_memory = 'friends'").unwrap();
         assert_policy(&privacy, "8100", "friends", 6);
         let limit = configure_guild("default_bot_exchange_limit = 0").unwrap();
         assert_policy(&limit, "8100", "public-only", 0);
+    }
+
+    #[test]
+    fn intake_mode_is_per_route_and_only_stamped_for_mentions_or_replies() {
+        let cfg =
+            configure_guild("intake_mode = {'8100' = 'mentions-or-replies', '8101' = 'full'}")
+                .unwrap();
+        assert!(cfg.routes["8100"].mentions_only());
+        for full in ["8101", "9100"] {
+            assert!(!cfg.routes[full].mentions_only());
+            let mut body = serde_json::json!({"content": "test", "intake_mode": "stale"});
+            cfg.stamp_policy("8100", &mut body);
+            assert_eq!(body["intake_mode"], "mentions-or-replies");
+            cfg.stamp_policy(full, &mut body);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "content": "test", "privacy_memory": "public-only", "bot_exchange_limit": 6
+                })
+            );
+        }
     }
 
     #[test]
@@ -729,7 +783,11 @@ muse_skills_dir = "workspace/custom-skills"
                 assert!(configure_guild(&setting).is_err(), "{setting}");
             }
         }
-        for (key, value) in [("privacy_memory", "'friends'"), ("bot_exchange_limit", "6")] {
+        for (key, value) in [
+            ("privacy_memory", "'friends'"),
+            ("bot_exchange_limit", "6"),
+            ("intake_mode", "'mentions-or-replies'"),
+        ] {
             assert!(configure_guild(&format!("{key} = {value}")).is_err());
             for channel in ["private phrase", "8199", "9100"] {
                 let setting = format!("{key} = {{'{channel}' = {value}}}");
@@ -740,12 +798,32 @@ muse_skills_dir = "workspace/custom-skills"
     }
 
     #[test]
+    fn intake_mode_rejects_invalid_values_and_duplicate_overrides() {
+        for value in [
+            "'Full'",
+            "'mentions_only'",
+            "'private phrase'",
+            "true",
+            "{full = {}}",
+            "['mentions-or-replies']",
+        ] {
+            let setting = format!("intake_mode = {{'8100' = {value}}}");
+            let error = configure_guild(&setting).unwrap_err();
+            assert!(!format!("{error:#?}").contains("private phrase"));
+        }
+        let duplicate = "intake_mode = {'8100' = 'full', '8100' = 'mentions-or-replies'}";
+        assert!(configure_guild(duplicate).is_err());
+    }
+
+    #[test]
     fn example_config_loads_with_a_fixture_token() {
         let example =
             include_str!("../config.example.toml").replace("REPLACE_WITH_DISCORD_BOT_TOKEN", TOKEN);
         let cfg = load(&example, None).unwrap();
         assert_policy(&cfg, "8100", "public-only", 3);
         assert_policy(&cfg, "8101", "nothing", 6);
+        assert_policy(&cfg, "8102", "friends", 6);
+        assert!(cfg.routes["8102"].mentions_only());
     }
 
     #[test]

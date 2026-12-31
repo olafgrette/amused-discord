@@ -152,6 +152,7 @@ fn migrate_posts(tx: &Transaction<'_>) -> Result<()> {
             guild_id: row.get(0)?,
             channel_id: row.get(1)?,
             session_id: Uuid::try_parse(row.get_ref(2)?.as_str()?)?,
+            intake_mode: Default::default(),
         };
         let message: String = row.get(3)?;
         let author: String = row.get(4)?;
@@ -335,7 +336,8 @@ pub(super) fn target(
     let row = tx
         .query_row(
             "SELECT e.id, e.revision_hash, e.expires_at,
-            CASE WHEN n.session_id <> e.session_id THEN 'stale'
+            CASE WHEN ?6 AND e.state <> 'accepted' THEN 'unavailable'
+                 WHEN n.session_id <> e.session_id THEN 'stale'
                  WHEN n.event = 'delete' OR EXISTS (SELECT 1 FROM unseen_deletes u
                     WHERE u.guild_id=e.guild_id AND u.channel_id=e.channel_id
                     AND u.session_id=e.session_id AND u.message_id=e.message_id) THEN 'deleted'
@@ -354,7 +356,8 @@ pub(super) fn target(
                 route.channel_id,
                 route.session_id.to_string(),
                 message,
-                now
+                now,
+                route.mentions_only()
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)),
         )
@@ -741,17 +744,25 @@ impl Journal {
             let check_us = clock_us();
             let now = check_us / MICROS_PER_SECOND;
             let session = route.session_id.to_string();
-            let Some(position) = tx.query_row(
-                "SELECT position FROM outbound_entries WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3
+            let Some((position, arrow)) = tx.query_row(
+                "SELECT position,parent FROM outbound_entries WHERE guild_id=?1 AND channel_id=?2 AND session_id=?3
                  AND send_id=?4 AND (?5 IS NULL OR parent=?5) AND state='pending' AND post_started=0
                  AND legacy_standalone_echo IS NULL",
                 params![route.guild_id, route.channel_id, session, send_id, parent],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
             ).optional()? else {
                 return Ok(PostDispatch::Changed);
             };
             ensure!(reserved_context(tx, position)? == ids, "send context mismatch");
             let mut targets = Vec::with_capacity(revisions.len());
+            // A standalone arrow checks local eligibility, not channel
+            // history. Recheck after staging or a 429, in the dispatch commit.
+            if route.mentions_only() && let Some(id) = arrow.as_deref().filter(|id| !ids.contains(id)) {
+                match target(tx, route, id, now)? {
+                    Some(t) if t.state == "active" => targets.push(t),
+                    _ => return Ok(PostDispatch::Changed),
+                }
+            }
             for (id, revision) in revisions {
                 match target(tx, route, id, now)? {
                     Some(t) if t.matches(revision) => targets.push(t),
@@ -1526,9 +1537,9 @@ impl Journal {
                 let position = tx.last_insert_rowid();
                 if hidden {
                     preserve_posted_identity(tx, route, message)?;
-                } else if echo && changed {
+                } else if echo && changed && !route.mentions_only() {
                     gap = enqueue_late_receipt(tx, route, body, revision, now)?;
-                } else if echo {
+                } else if echo && !changed {
                     gap = Self::enqueue_tx(tx, route, None, revision, body, body["edited_timestamp"].as_str(), now)?;
                 }
                 (position, result)

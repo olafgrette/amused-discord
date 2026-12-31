@@ -180,21 +180,28 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_intake("full").await
+    }
+
+    async fn with_intake(mode: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            r#"
+            format!(
+                r#"
             bot_token = "fixture-credential"
             owner_user_id = "8300"
             muse_skills_dir = "skills"
             private_phrases = ["withheld"]
             [guilds."8000"]
-            agent_bot_ids = {"8100" = ["8301", "8400"]}
+            agent_bot_ids = {{"8100" = ["8301", "8400"]}}
+            intake_mode = {{"8100" = "{mode}"}}
             [guilds."8000".channels]
             "8100" = "502975d7-ae79-4320-b154-5af11414b775"
             "8101" = "397b44dc-8994-4bb1-83c6-e090e25dea13"
-        "#,
+        "#
+            ),
         )
         .unwrap();
         let config = Arc::new(Config::load(&path, None).unwrap());
@@ -311,6 +318,285 @@ async fn withheld_creates_keep_their_contents_out_of_the_journal() {
                 .any(|s| s == b"withheld body")
         );
     }
+}
+
+fn mention(id: &str, author: &str) -> Value {
+    let mut raw = message(id, author, "<@8400> question");
+    raw["mentions"] = json!([{"id":BOT}]);
+    raw
+}
+
+#[tokio::test]
+async fn mentions_only_requires_a_direct_create_from_a_human_or_listed_peer() {
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let mut broadcast = message("8200", OWNER, "@everyone @here <@8400>");
+    broadcast["mention_everyone"] = true.into();
+    broadcast["mention_roles"] = json!([BOT]);
+    let mut peer = mention("8201", "8301");
+    peer["author"]["bot"] = true.into();
+    let mut background = peer.clone();
+    background["id"] = "8202".into();
+    background["mentions"] = json!([]);
+    let mut unlisted = mention("8203", "8302");
+    unlisted["author"]["bot"] = true.into();
+    let mut system = mention("8204", OWNER);
+    system["type"] = 6.into();
+    let mut ordinary = message("8205", "8303", "talking to the room");
+    let mut edit = ordinary.clone();
+    edit["mentions"] = json!([{"id":BOT}]);
+    ordinary["channel_id"] = "8101".into();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", broadcast),
+        event("MESSAGE_CREATE", peer),
+        event("MESSAGE_CREATE", background),
+        event("MESSAGE_CREATE", unlisted),
+        event("MESSAGE_CREATE", system),
+        event("MESSAGE_CREATE", message("8205", "8303", "ambient")),
+        event("MESSAGE_UPDATE", edit),
+        event("MESSAGE_CREATE", ordinary),
+        event("MESSAGE_CREATE", mention("8206", OWNER)),
+        event("MESSAGE_CREATE", mention("8207", "8303")),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|r| r["event"] == "create" && r["is_direct_address"] == true)
+    );
+    assert_eq!(rows[0]["message_id"], "8201");
+    assert_eq!(rows[0]["is_agent_trigger"], true);
+    assert_eq!(rows[1]["is_owner_message"], true);
+    assert_eq!(rows[2]["is_owner_message"], false);
+    assert_eq!(f.drain("8101")[0]["is_direct_address"], false);
+}
+
+#[tokio::test]
+async fn mentions_only_accepts_unpinged_replies_and_never_quotes_ambient_parents() {
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let mut own = message("8200", BOT, "grid");
+    own["author"]["bot"] = true.into();
+    let mut reply = message("8201", OWNER, "nice!");
+    reply["type"] = 19.into();
+    reply["message_reference"] = json!({"channel_id":CHANNEL,"message_id":"8200"});
+    reply["referenced_message"] = own.clone();
+    let mut missing = reply.clone();
+    missing["id"] = "8202".into();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("referenced_message");
+    let mut foreign = missing.clone();
+    let mut deleted = missing.clone();
+    deleted["id"] = "8206".into();
+    deleted["referenced_message"] = Value::Null;
+    foreign["id"] = "8203".into();
+    foreign["message_reference"]["channel_id"] = "8101".into();
+    let mut other = reply.clone();
+    other["id"] = "8204".into();
+    other["message_reference"]["message_id"] = "8199".into();
+    other["referenced_message"] = message("8199", "8303", "ambient");
+    let mut ping = other.clone();
+    ping["id"] = "8205".into();
+    ping["mentions"] = json!([{"id":BOT}]);
+    f.ingest(vec![
+        event("MESSAGE_CREATE", own),
+        event("MESSAGE_REACTION_ADD", reaction(OWNER)),
+        event("MESSAGE_CREATE", reply),
+        event("MESSAGE_CREATE", missing),
+        event("MESSAGE_CREATE", foreign),
+        event("MESSAGE_CREATE", other),
+        event("MESSAGE_CREATE", ping),
+        event("MESSAGE_CREATE", deleted),
+    ])
+    .await;
+    let rows = f.drain(CHANNEL);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["reply_context"]["text"], "grid");
+    assert_eq!(rows[1]["message_id"], "8202");
+    assert_eq!(rows[1]["is_direct_address"], true);
+    assert_eq!(rows[2]["message_id"], "8205");
+    assert_eq!(rows[2]["reply_context"], json!({"state":"unavailable"}));
+    assert_eq!(rows[3]["message_id"], "8206");
+    assert_eq!(rows[3]["reply_context"], json!({"state":"deleted"}));
+    let route = &f.config.routes[CHANNEL];
+    assert_eq!(
+        f.journal.post_author(route, "8200").unwrap().as_deref(),
+        Some(BOT)
+    );
+    let mut full = route.clone();
+    full.intake_mode = crate::config::IntakeMode::Full;
+    assert!(
+        f.journal
+            .peek(&full, crate::now_seconds() + 15)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn mode_switch_drops_passive_work_and_edits_promoted_by_full_intake() {
+    let f = Fixture::new().await;
+    let mut edit = mention("8201", OWNER);
+    edit["edited_timestamp"] = "2026-01-01T00:00:01Z".into();
+    f.ingest(vec![
+        event("MESSAGE_CREATE", message("8200", OWNER, "ambient")),
+        event("MESSAGE_CREATE", message("8201", OWNER, "before")),
+        event("MESSAGE_UPDATE", edit),
+        event("MESSAGE_CREATE", message("8202", BOT, "own post")),
+        event("MESSAGE_CREATE", mention("8203", OWNER)),
+    ])
+    .await;
+    let mut route = f.config.routes[CHANNEL].clone();
+    route.intake_mode = crate::config::IntakeMode::MentionsOrReplies;
+    let item = f
+        .journal
+        .peek(&route, crate::now_seconds())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.body["message_id"], "8203");
+}
+
+#[tokio::test]
+async fn mentions_only_records_a_delete_that_races_a_post_receipt() {
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let mut own = message("8200", BOT, "deleted before confirmation");
+    own["author"]["bot"] = true.into();
+    f.ingest(vec![
+        event(
+            "MESSAGE_DELETE",
+            json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8200"}),
+        ),
+        event("MESSAGE_CREATE", own),
+    ])
+    .await;
+    let route = &f.config.routes[CHANNEL];
+    assert_eq!(
+        f.journal.post_state(route, "8200").unwrap().as_deref(),
+        Some("deleted")
+    );
+    assert!(f.drain(CHANNEL).is_empty());
+}
+
+#[tokio::test]
+async fn mentions_only_does_not_restore_obsolete_text_from_a_late_receipt() {
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let route = &f.config.routes[CHANNEL];
+    let now = crate::now_seconds();
+    let send = "13202c52-10e4-41f3-97bd-04b986837334";
+    f.journal
+        .reserve_context_send(route, None, &[], send, "draft", now)
+        .unwrap();
+    assert!(
+        f.journal
+            .start_context_post(route, send, &[], None, now)
+            .unwrap()
+    );
+    let mut own = message("8200", BOT, "obsolete");
+    own["author"]["bot"] = true.into();
+    own["nonce"] = "EyAsUhDkQfOXvQS5hoNzNA".into();
+    f.ingest(vec![
+        event(
+            "MESSAGE_UPDATE",
+            json!({"guild_id":"8000","channel_id":CHANNEL,"id":"8200",
+            "content":"changed","edited_timestamp":"2026-12-01T00:01:00Z"}),
+        ),
+        event("MESSAGE_CREATE", own),
+    ])
+    .await;
+    let receipt = f.journal.post_by_send_id(route, send).unwrap().unwrap();
+    assert_eq!(receipt["state"], "posted");
+    assert_eq!(receipt["context_state"], "unavailable");
+    assert!(receipt.get("text").is_none());
+    assert!(f.drain(CHANNEL).is_empty());
+}
+
+#[tokio::test]
+async fn mentions_only_retires_pinned_notes_after_their_envelopes_expire() {
+    use crate::journal::scratchpad::Mutation;
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let route = &f.config.routes[CHANNEL];
+    let j = &f.journal;
+    let now = crate::now_seconds();
+    let send = "13202c52-10e4-41f3-97bd-04b986837334";
+    let note = "00000000-0000-4000-8000-000000000002";
+    let source = mention("8200", OWNER);
+    let revision = author_revision(&source, None);
+    f.ingest(vec![event("MESSAGE_CREATE", source)]).await;
+    assert_eq!(f.drain(CHANNEL).len(), 1);
+    j.reserve_send(route, "8200", send, "reply", now).unwrap();
+    assert!(
+        j.start_post(route, "8200", send, &revision, None, now)
+            .unwrap()
+    );
+    let mut own = message("8201", BOT, "confirmed");
+    own["author"]["bot"] = true.into();
+    own["type"] = 19.into();
+    own["message_reference"] = json!({"channel_id":CHANNEL,"message_id":"8200"});
+    let body = project(&own, route, None, BOT, &f.config).unwrap();
+    j.record_post(route, "reply", &body, Some(send), now)
+        .unwrap();
+    let apply = |change| {
+        j.apply_note(route, "8200", send, note, OWNER, &revision, change, now)
+            .unwrap()
+    };
+    let add = Mutation::Add {
+        kind: "note".into(),
+        text: "keep".into(),
+        person_id: None,
+    };
+    assert_eq!(apply(add)["state"], "added");
+    assert_eq!(apply(Mutation::Pin)["state"], "pinned");
+    let later = now + 8 * 86400;
+    j.maintain(later).unwrap();
+    assert!(j.admitted_author(route, "8200").unwrap().is_none());
+    assert!(j.note_for_pin(route, note, later).unwrap().is_some());
+    f.ingest(vec![event(
+        "MESSAGE_UPDATE",
+        json!({
+        "guild_id":"8000","channel_id":CHANNEL,"id":"8200","author":{"id":OWNER},"content":"changed"
+        }),
+    )])
+    .await;
+    assert!(j.note_for_pin(route, note, later).unwrap().is_none());
+    assert!(f.drain(CHANNEL).is_empty());
+}
+
+#[tokio::test]
+async fn mentions_only_edits_and_deletes_silently_revoke_pending_and_delivered_sources() {
+    let f = Fixture::with_intake("mentions-or-replies").await;
+    let route = &f.config.routes[CHANNEL];
+    let state = |id| {
+        f.journal
+            .target_state(route, id, crate::now_seconds())
+            .unwrap()
+    };
+    f.ingest(vec![event("MESSAGE_CREATE", mention("8200", OWNER))])
+        .await;
+    assert_eq!(state("8200"), "unavailable");
+    assert_eq!(f.drain(CHANNEL).len(), 1);
+    assert_eq!(state("8200"), "active");
+    let mut edited = mention("8200", OWNER);
+    edited["content"] = "changed".into();
+    let mut pending = edited.clone();
+    pending["id"] = "8201".into();
+    f.ingest(vec![
+        event("MESSAGE_UPDATE", edited),
+        event("MESSAGE_CREATE", mention("8201", OWNER)),
+        event("MESSAGE_UPDATE", pending),
+    ])
+    .await;
+    assert_eq!(state("8200"), "stale");
+    assert!(f.drain(CHANNEL).is_empty());
+    f.ingest(vec![event(
+        "MESSAGE_DELETE_BULK",
+        json!({
+            "guild_id":"8000", "channel_id":CHANNEL, "ids":["8200","8201","8202"]
+        }),
+    )])
+    .await;
+    assert_eq!(state("8200"), "deleted");
+    assert!(f.drain(CHANNEL).is_empty());
 }
 
 #[tokio::test]
